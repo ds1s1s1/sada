@@ -1,0 +1,31 @@
+[package]
+name = "sada-setup"
+version = "2.0.0"
+description = "Sada Windows Installer"
+authors = ["Sada Contributors"]
+edition = "2021"
+
+[lib]
+name = "sada_setup_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+winreg = "0.55"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+debug = false
+strip = true
+lto = true
+opt-level = "s"
+codegen-units = 1

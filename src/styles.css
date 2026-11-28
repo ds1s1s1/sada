@@ -1,0 +1,112 @@
+@import "tailwindcss";
+@import "@fontsource/plus-jakarta-sans/400.css";
+@import "@fontsource/plus-jakarta-sans/500.css";
+@import "@fontsource/plus-jakarta-sans/600.css";
+@import "@fontsource/plus-jakarta-sans/700.css";
+@import "@fontsource/ibm-plex-sans-arabic/400.css";
+@import "@fontsource/ibm-plex-sans-arabic/500.css";
+@import "@fontsource/ibm-plex-sans-arabic/600.css";
+@import "@fontsource/ibm-plex-sans-arabic/700.css";
+
+:root {
+  --sada-accent: #e6b95e;
+  --sada-accent-soft: rgba(230, 185, 94, 0.16);
+  --sada-accent-glow: rgba(230, 185, 94, 0.08);
+  --sada-bg: #07080c;
+  --sada-surface: #0e1118;
+  --sada-surface-2: #151924;
+  --sada-border: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="slate"] {
+  --sada-accent: #60a5fa;
+  --sada-accent-soft: rgba(96, 165, 250, 0.16);
+  --sada-accent-glow: rgba(96, 165, 250, 0.08);
+}
+
+[data-theme="emerald"] {
+  --sada-accent: #34d399;
+  --sada-accent-soft: rgba(52, 211, 153, 0.16);
+  --sada-accent-glow: rgba(52, 211, 153, 0.08);
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: #f4f6fb;
+  font-family: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Pre-feathered radial backdrop for opaque flyout (zero filter: blur stutter) */
+.sada-flyout-shell {
+  background:
+    radial-gradient(circle at 85% 0%, var(--sada-accent-glow) 0%, transparent 55%),
+    radial-gradient(circle at 15% 100%, rgba(255, 255, 255, 0.03) 0%, transparent 50%),
+    var(--sada-bg);
+}
+
+/* Custom sleek range slider */
+input[type="range"].sada-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].sada-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--sada-accent);
+  border: 2px solid #07080c;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18);
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+input[type="range"].sada-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+/* Marquee for long media titles in taskbar widget */
+@keyframes sada-marquee {
+  0%, 15% {
+    transform: translateX(0%);
+  }
+  85%, 100% {
+    transform: translateX(-35%);
+  }
+}
+
+.sada-marquee-active {
+  display: inline-block;
+  animation: sada-marquee 9s linear infinite alternate;
+}
+
+/* Thin dark scrollbar inside mixer list */
+.sada-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.sada-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sada-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}

@@ -1,12 +1,12 @@
-# OS / editor
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+installer/node_modules/
+installer/dist/
+installer/src-tauri/target/
+installer/src-tauri/gen/
+release-out/
+*.pdb
 .DS_Store
 Thumbs.db
-desktop.ini
-*.user
-.vscode/
-.idea/
-
-# Build output
-*.obj
-*.exe
-*.dll

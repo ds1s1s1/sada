@@ -116,6 +116,52 @@ fn resolve_process_name(pid: u32) -> String {
     }
 }
 
+pub fn poll_audio_snapshot_lite() -> AudioSnapshot {
+    let Some(enumerator) = create_enumerator() else {
+        return AudioSnapshot {
+            master_volume: 1.0,
+            master_muted: false,
+            master_peak: 0.0,
+            devices: Vec::new(),
+            app_sessions: Vec::new(),
+        };
+    };
+
+    unsafe {
+        let default_dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok();
+        let (master_volume, master_muted, master_peak) = if let Some(ref dev) = default_dev {
+            let ep_vol: Option<IAudioEndpointVolume> = dev.Activate(CLSCTX_ALL, None).ok();
+            let vol = ep_vol
+                .as_ref()
+                .and_then(|v| v.GetMasterVolumeLevelScalar().ok())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            let muted = ep_vol
+                .as_ref()
+                .and_then(|v| v.GetMute().ok())
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let meter: Option<IAudioMeterInformation> = dev.Activate(CLSCTX_ALL, None).ok();
+            let peak = meter
+                .as_ref()
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            (vol, muted, peak)
+        } else {
+            (1.0, false, 0.0)
+        };
+
+        AudioSnapshot {
+            master_volume,
+            master_muted,
+            master_peak,
+            devices: Vec::new(),
+            app_sessions: Vec::new(),
+        }
+    }
+}
+
 pub fn poll_audio_snapshot() -> AudioSnapshot {
     let Some(enumerator) = create_enumerator() else {
         return AudioSnapshot {

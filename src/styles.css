@@ -95,7 +95,14 @@ input[type="range"].sada-slider:hover::-webkit-slider-thumb {
 }
 
 .sada-marquee-active {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.group:hover .sada-marquee-active {
   display: inline-block;
+  text-overflow: clip;
   animation: sada-marquee 9s linear infinite alternate;
 }
 

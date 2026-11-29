@@ -14,7 +14,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-use audio::{AudioSnapshot, poll_audio_snapshot};
+use audio::{AudioSnapshot, poll_audio_snapshot, poll_audio_snapshot_lite};
 use smtc::{MediaSessionInfo, ThumbnailCache, poll_smtc_sessions};
 use state::{AppSettings, Language, ThemeId, load_settings, save_settings, sync_startup_registry};
 use window_fx::{
@@ -56,7 +56,7 @@ impl AppController {
         }
     }
 
-    fn build_snapshot(&self) -> UiSnapshot {
+    fn build_snapshot(&self, full_audio: bool) -> UiSnapshot {
         let settings = self
             .settings
             .lock()
@@ -64,7 +64,11 @@ impl AppController {
             .unwrap_or_default();
         let (sessions, active_app_id) =
             poll_smtc_sessions(settings.preferred_app.as_deref(), &self.thumb_cache);
-        let audio = poll_audio_snapshot();
+        let audio = if full_audio {
+            poll_audio_snapshot()
+        } else {
+            poll_audio_snapshot_lite()
+        };
         let geom = probe_taskbar_geometry();
         UiSnapshot {
             settings,
@@ -76,7 +80,11 @@ impl AppController {
     }
 
     fn emit_snapshot(&self, app: &AppHandle) -> UiSnapshot {
-        let snap = self.build_snapshot();
+        let flyout_open = app
+            .get_webview_window("flyout")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let snap = self.build_snapshot(flyout_open);
         if let Ok(mut last) = self.last_snapshot.lock() {
             *last = Some(snap.clone());
         }
@@ -148,13 +156,18 @@ fn position_flyout_window(flyout: &WebviewWindow) {
 }
 
 fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
-    let Some(flyout) = app.get_webview_window("flyout") else {
-        return;
-    };
     let ctrl = app.state::<AppController>();
-    let is_visible = flyout.is_visible().unwrap_or(false);
-    if is_visible && !force_open {
-        let _ = flyout.hide();
+    if let Some(flyout) = app.get_webview_window("flyout") {
+        let is_visible = flyout.is_visible().unwrap_or(false);
+        if is_visible && !force_open {
+            let _ = flyout.close();
+            return;
+        }
+        position_flyout_window(&flyout);
+        let _ = flyout.show();
+        position_flyout_window(&flyout);
+        let _ = flyout.set_focus();
+        ctrl.emit_snapshot(app);
         return;
     }
 
@@ -170,6 +183,41 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
             return;
         }
     }
+
+    let Ok(flyout) = tauri::WebviewWindowBuilder::new(
+        app,
+        "flyout",
+        tauri::WebviewUrl::App("index.html?view=flyout".into()),
+    )
+    .title("Sada")
+    .inner_size(FLYOUT_WIDTH_LOGICAL, FLYOUT_HEIGHT_LOGICAL)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .shadow(false)
+    .additional_browser_args("--disable-background-networking --disk-cache-size=1")
+    .build()
+    else {
+        return;
+    };
+
+    if let Ok(raw) = flyout.hwnd() {
+        apply_flyout_styles(raw.0 as windows_sys::Win32::Foundation::HWND);
+    }
+    let flyout_handle = app.clone();
+    let flyout_win = flyout.clone();
+    flyout.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            let c = flyout_handle.state::<AppController>();
+            if let Ok(mut g) = c.last_flyout_blur.lock() {
+                *g = Some(Instant::now());
+            }
+            let _ = flyout_win.close();
+        }
+    });
 
     position_flyout_window(&flyout);
     let _ = flyout.show();
@@ -234,8 +282,12 @@ fn register_global_hotkeys(app: &AppHandle, play_pause_combo: &str, mute_combo: 
 }
 
 #[tauri::command]
-fn get_state(ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
-    ctrl.build_snapshot()
+fn get_state(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
+    let flyout_open = app
+        .get_webview_window("flyout")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    ctrl.build_snapshot(flyout_open)
 }
 
 #[tauri::command]
@@ -246,7 +298,7 @@ fn open_flyout(app: AppHandle) {
 #[tauri::command]
 fn close_flyout(app: AppHandle) {
     if let Some(flyout) = app.get_webview_window("flyout") {
-        let _ = flyout.hide();
+        let _ = flyout.close();
     }
 }
 
@@ -534,24 +586,6 @@ pub fn run() {
             let handle = app.handle().clone();
             let ctrl = app.state::<AppController>();
 
-            if let Some(flyout) = app.get_webview_window("flyout") {
-                if let Ok(raw) = flyout.hwnd() {
-                    apply_flyout_styles(raw.0 as windows_sys::Win32::Foundation::HWND);
-                }
-                position_flyout_window(&flyout);
-                let flyout_handle = handle.clone();
-                let flyout_win = flyout.clone();
-                flyout.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
-                        let c = flyout_handle.state::<AppController>();
-                        if let Ok(mut g) = c.last_flyout_blur.lock() {
-                            *g = Some(Instant::now());
-                        }
-                        let _ = flyout_win.hide();
-                    }
-                });
-            }
-
             if let Some(bar) = app.get_webview_window("bar") {
                 if let Ok(raw) = bar.hwnd() {
                     apply_inline_taskbar_styles(raw.0 as windows_sys::Win32::Foundation::HWND);
@@ -618,12 +652,12 @@ pub fn run() {
                 let mut tick: u64 = 0;
                 while running.load(Ordering::Relaxed) {
                     let c = poll_handle.state::<AppController>();
-                    let snap = c.build_snapshot();
-                    let is_playing = snap.sessions.iter().any(|s| s.is_playing);
                     let flyout_open = poll_handle
                         .get_webview_window("flyout")
                         .and_then(|w| w.is_visible().ok())
                         .unwrap_or(false);
+                    let snap = c.build_snapshot(flyout_open);
+                    let is_playing = snap.sessions.iter().any(|s| s.is_playing);
 
                     let changed = c
                         .last_snapshot
@@ -659,7 +693,7 @@ pub fn run() {
                     }
 
                     tick = tick.wrapping_add(1);
-                    let sleep_ms = if flyout_open || is_playing { 240 } else { 750 };
+                    let sleep_ms = if flyout_open || is_playing { 240 } else { 1500 };
                     std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });

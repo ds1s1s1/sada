@@ -141,7 +141,7 @@ export function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-[16px] font-bold text-white">{t.title}</h1>
               <span className="rounded-full bg-[#E6B95E]/15 px-2 py-0.5 text-[10px] font-semibold text-[#E6B95E]">
-                v{env?.targetVersion ?? "2.0.0"}
+                v{env?.targetVersion ?? "1.0.0"}
               </span>
             </div>
             <p className="text-[11.5px] text-white/50">{t.subtitle}</p>

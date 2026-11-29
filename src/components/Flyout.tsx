@@ -92,7 +92,7 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
             <div className="flex items-center gap-1.5">
               <h1 className="text-[14px] font-bold tracking-tight text-white">{copy.appName}</h1>
               <span className="rounded-full bg-[var(--sada-accent-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--sada-accent)]">
-                2.0
+                1.0
               </span>
             </div>
             <p className="text-[10.5px] text-white/50">{copy.tagline}</p>

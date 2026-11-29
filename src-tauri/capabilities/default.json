@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Least-privilege capabilities for Sada flyout and taskbar widget",
-  "windows": ["flyout", "bar"],
+  "windows": ["flyout"],
   "permissions": [
     "core:default",
     "core:window:allow-hide",

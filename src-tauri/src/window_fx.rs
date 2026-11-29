@@ -4,7 +4,7 @@ use std::mem::size_of;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
@@ -15,9 +15,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYOUTRTL, WS_EX_TOOLWINDOW,
 };
 
 /// RAII guard enforcing Per-Monitor V2 DPI awareness for physical-pixel Win32 queries.
@@ -292,33 +291,6 @@ pub fn compute_flyout_position(geom: &TaskbarGeometry, phys_w: i32, phys_h: i32)
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
 }
 
-/// Applies non-activating topmost toolwindow styles for the inline taskbar widget.
-pub fn apply_inline_taskbar_styles(hwnd: HWND) {
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
-        let next = ex | WS_EX_TOOLWINDOW as usize | WS_EX_NOACTIVATE as usize | WS_EX_TOPMOST as usize;
-        if next != ex {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
-        }
-        let pref: u32 = DWMWCP_DONOTROUND as u32;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            &pref as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-    }
-}
-
 /// Applies Win11 rounded corners + toolwindow style for the opaque dark Flyout.
 pub fn apply_flyout_styles(hwnd: HWND) {
     unsafe {
@@ -342,21 +314,6 @@ pub fn apply_flyout_styles(hwnd: HWND) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-    }
-}
-
-/// Re-asserts topmost z-order for the inline taskbar widget without stealing focus.
-pub fn keep_bar_topmost(hwnd: HWND) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }

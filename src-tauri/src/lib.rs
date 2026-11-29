@@ -1,6 +1,7 @@
 mod audio;
 mod smtc;
 mod state;
+mod taskbar_bar;
 mod window_fx;
 
 use std::str::FromStr;
@@ -17,14 +18,14 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use audio::{AudioSnapshot, poll_audio_snapshot, poll_audio_snapshot_lite};
 use smtc::{MediaSessionInfo, ThumbnailCache, poll_smtc_sessions};
 use state::{AppSettings, Language, ThemeId, load_settings, save_settings, sync_startup_registry};
+use taskbar_bar::{BarRenderState, NativeBarHandle, parse_hex_argb, spawn_native_bar};
 use window_fx::{
-    apply_flyout_styles, apply_inline_taskbar_styles, bar_x_to_offset, compute_flyout_position,
-    compute_taskbar_bar_position, is_fullscreen_foreground, keep_bar_topmost,
-    probe_taskbar_geometry,
+    apply_flyout_styles, compute_flyout_position, compute_taskbar_bar_position,
+    is_fullscreen_foreground, probe_taskbar_geometry,
 };
 
-const BAR_WIDTH_LOGICAL: f64 = 248.0;
-const BAR_HEIGHT_LOGICAL: f64 = 34.0;
+pub const BAR_WIDTH_LOGICAL: f64 = 248.0;
+pub const BAR_HEIGHT_LOGICAL: f64 = 34.0;
 const FLYOUT_WIDTH_LOGICAL: f64 = 384.0;
 const FLYOUT_HEIGHT_LOGICAL: f64 = 584.0;
 
@@ -43,17 +44,64 @@ pub struct AppController {
     pub last_snapshot: Mutex<Option<UiSnapshot>>,
     pub last_flyout_blur: Mutex<Option<Instant>>,
     pub running: Arc<AtomicBool>,
+    pub native_bar: Arc<NativeBarHandle>,
 }
 
 impl AppController {
     fn new(settings: AppSettings) -> Self {
+        let initial_bar = BarRenderState {
+            visible: settings.show_taskbar_bar,
+            is_rtl_lang: settings.language == Language::Ar,
+            bar_offset_x: settings.bar_offset_x,
+            ..Default::default()
+        };
         Self {
             settings: Mutex::new(settings),
             thumb_cache: Arc::new(Mutex::new(ThumbnailCache::default())),
             last_snapshot: Mutex::new(None),
             last_flyout_blur: Mutex::new(None),
             running: Arc::new(AtomicBool::new(true)),
+            native_bar: NativeBarHandle::new(initial_bar),
         }
+    }
+
+    fn sync_native_bar(&self, snap: &UiSnapshot) {
+        let fs_hide = snap.settings.hide_in_fullscreen && is_fullscreen_foreground();
+        let active = snap
+            .active_app_id
+            .as_ref()
+            .and_then(|id| snap.sessions.iter().find(|s| &s.app_id == id))
+            .or_else(|| snap.sessions.first());
+        let ready = if snap.settings.language == Language::Ar {
+            "صدى · جاهز"
+        } else {
+            "Sada · Ready"
+        };
+        let title = active
+            .map(|s| {
+                if s.title.is_empty() {
+                    s.app_name.clone()
+                } else {
+                    s.title.clone()
+                }
+            })
+            .unwrap_or_else(|| ready.to_string());
+        let accent_argb = active
+            .map(|s| parse_hex_argb(&s.accent_hex))
+            .unwrap_or(0xFFE6_B95E);
+
+        self.native_bar.update_state(BarRenderState {
+            visible: snap.settings.show_taskbar_bar && !fs_hide,
+            title,
+            is_playing: active.map(|s| s.is_playing).unwrap_or(false),
+            accent_argb,
+            peak: snap.audio.master_peak,
+            master_volume: snap.audio.master_volume,
+            master_muted: snap.audio.master_muted,
+            is_rtl_lang: snap.settings.language == Language::Ar,
+            bar_offset_x: snap.settings.bar_offset_x,
+            active_app_id: snap.active_app_id.clone(),
+        });
     }
 
     fn build_snapshot(&self, full_audio: bool) -> UiSnapshot {
@@ -85,10 +133,13 @@ impl AppController {
             .and_then(|w| w.is_visible().ok())
             .unwrap_or(false);
         let snap = self.build_snapshot(flyout_open);
+        self.sync_native_bar(&snap);
         if let Ok(mut last) = self.last_snapshot.lock() {
             *last = Some(snap.clone());
         }
-        let _ = app.emit("sada://state", &snap);
+        if flyout_open {
+            let _ = app.emit("sada://state", &snap);
+        }
         snap
     }
 
@@ -116,31 +167,8 @@ fn physical_window_size(
     )
 }
 
-fn reposition_taskbar_bar(app: &AppHandle, ctrl: &AppController) {
-    let Some(bar) = app.get_webview_window("bar") else {
-        return;
-    };
-    let (show, saved_offset_x, hide_fs) = ctrl
-        .settings
-        .lock()
-        .map(|s| (s.show_taskbar_bar, s.bar_offset_x, s.hide_in_fullscreen))
-        .unwrap_or((true, None, true));
-
-    let geom = probe_taskbar_geometry();
-    let (phys_w, phys_h) =
-        physical_window_size(&bar, BAR_WIDTH_LOGICAL, BAR_HEIGHT_LOGICAL, geom.dpi_scale);
-    let (x, y) = compute_taskbar_bar_position(&geom, phys_w, phys_h, saved_offset_x);
-    let _ = bar.set_position(PhysicalPosition::new(x, y));
-
-    let should_show = show && !(hide_fs && is_fullscreen_foreground());
-    if should_show {
-        let _ = bar.show();
-        if let Ok(raw) = bar.hwnd() {
-            apply_inline_taskbar_styles(raw.0 as windows_sys::Win32::Foundation::HWND);
-        }
-    } else {
-        let _ = bar.hide();
-    }
+fn reposition_taskbar_bar(_app: &AppHandle, ctrl: &AppController) {
+    ctrl.native_bar.reposition();
 }
 
 fn position_flyout_window(flyout: &WebviewWindow) {
@@ -460,50 +488,14 @@ fn update_settings_cmd(
 }
 
 #[tauri::command]
-fn move_bar_by(app: AppHandle, delta_x: i32) {
-    let Some(bar) = app.get_webview_window("bar") else {
-        return;
-    };
-    let geom = probe_taskbar_geometry();
-    let (phys_w, phys_h) =
-        physical_window_size(&bar, BAR_WIDTH_LOGICAL, BAR_HEIGHT_LOGICAL, geom.dpi_scale);
-    let Ok(pos) = bar.outer_position() else {
-        return;
-    };
-    let pad_x = (4.0 * geom.dpi_scale).round() as i32;
-    let max_x = (geom.taskbar.right - phys_w - pad_x).max(geom.taskbar.left + pad_x);
-    let next_x = (pos.x + delta_x).clamp(geom.taskbar.left + pad_x, max_x);
-    let centered_y = geom.taskbar.top + (geom.taskbar.height() - phys_h) / 2;
-    let max_y = (geom.taskbar.bottom - phys_h).max(geom.taskbar.top);
-    let next_y = centered_y.clamp(geom.taskbar.top, max_y);
-    let _ = bar.set_position(PhysicalPosition::new(next_x, next_y));
-}
-
-#[tauri::command]
-fn commit_bar_offset(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
-    if let Some(bar) = app.get_webview_window("bar") {
-        let geom = probe_taskbar_geometry();
-        let (phys_w, _) =
-            physical_window_size(&bar, BAR_WIDTH_LOGICAL, BAR_HEIGHT_LOGICAL, geom.dpi_scale);
-        if let Ok(pos) = bar.outer_position() {
-            let offset = bar_x_to_offset(&geom, pos.x, phys_w);
-            if let Ok(mut s) = ctrl.settings.lock() {
-                s.bar_offset_x = Some(offset);
-            }
-            ctrl.persist_settings();
-        }
-    }
-    ctrl.emit_snapshot(&app)
-}
-
-#[tauri::command]
 fn reset_bar_position(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
     if let Ok(mut s) = ctrl.settings.lock() {
         s.bar_offset_x = None;
     }
     ctrl.persist_settings();
-    reposition_taskbar_bar(&app, &ctrl);
-    ctrl.emit_snapshot(&app)
+    let snap = ctrl.emit_snapshot(&app);
+    ctrl.native_bar.reposition();
+    snap
 }
 
 fn run_smoke_test() {
@@ -578,20 +570,13 @@ pub fn run() {
             set_app_mute_cmd,
             set_output_device_cmd,
             update_settings_cmd,
-            move_bar_by,
-            commit_bar_offset,
             reset_bar_position,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             let ctrl = app.state::<AppController>();
 
-            if let Some(bar) = app.get_webview_window("bar") {
-                if let Ok(raw) = bar.hwnd() {
-                    apply_inline_taskbar_styles(raw.0 as windows_sys::Win32::Foundation::HWND);
-                }
-                reposition_taskbar_bar(&handle, &ctrl);
-            }
+            spawn_native_bar(handle.clone(), ctrl.native_bar.clone());
 
             let (pp, mt) = ctrl
                 .settings
@@ -665,31 +650,17 @@ pub fn run() {
                         .map(|last| last.as_ref() != Some(&snap))
                         .unwrap_or(true);
                     if changed {
+                        c.sync_native_bar(&snap);
                         if let Ok(mut last) = c.last_snapshot.lock() {
                             *last = Some(snap.clone());
                         }
-                        let _ = poll_handle.emit("sada://state", &snap);
+                        if flyout_open {
+                            let _ = poll_handle.emit("sada://state", &snap);
+                        }
                     }
 
-                    // Periodically enforce taskbar visibility (fullscreen hide + topmost z-order)
                     if tick % 4 == 0 {
-                        let (show, hide_fs) = c
-                            .settings
-                            .lock()
-                            .map(|s| (s.show_taskbar_bar, s.hide_in_fullscreen))
-                            .unwrap_or((true, true));
-                        if let Some(bar) = poll_handle.get_webview_window("bar") {
-                            let fs = hide_fs && is_fullscreen_foreground();
-                            if show && !fs {
-                                if !bar.is_visible().unwrap_or(false) {
-                                    reposition_taskbar_bar(&poll_handle, &c);
-                                } else if let Ok(raw) = bar.hwnd() {
-                                    keep_bar_topmost(raw.0 as windows_sys::Win32::Foundation::HWND);
-                                }
-                            } else if bar.is_visible().unwrap_or(false) {
-                                let _ = bar.hide();
-                            }
-                        }
+                        c.native_bar.keep_topmost();
                     }
 
                     tick = tick.wrapping_add(1);
@@ -707,6 +678,7 @@ pub fn run() {
         if let tauri::RunEvent::ExitRequested { .. } = event {
             let ctrl = app_handle.state::<AppController>();
             ctrl.running.store(false, Ordering::SeqCst);
+            ctrl.native_bar.close();
         }
     });
 }

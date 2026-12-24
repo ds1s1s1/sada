@@ -19,3 +19,8 @@ body,
   font-family: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
   user-select: none;
 }
+
+:focus-visible {
+  outline: 2px solid #e6b95e;
+  outline-offset: 2px;
+}

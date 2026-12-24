@@ -1,20 +1,7 @@
-[build]
-rustflags = [
-  "--remap-path-prefix=C:\\Users\\gaawo=/user",
-  "--remap-path-prefix=C:/Users/gaawo=/user",
-  "--remap-path-prefix=A:\\ss\\taskbar-music-lounge=/sada",
-  "--remap-path-prefix=A:/ss/taskbar-music-lounge=/sada",
-]
-
+# Added to the flags in the repository's own .cargo/config.toml.
 [target.x86_64-pc-windows-msvc]
 rustflags = [
-  "--remap-path-prefix=C:\\Users\\gaawo=/user",
-  "--remap-path-prefix=C:/Users/gaawo=/user",
-  "--remap-path-prefix=A:\\ss\\taskbar-music-lounge=/sada",
-  "--remap-path-prefix=A:/ss/taskbar-music-lounge=/sada",
-  "-C", "control-flow-guard",
   "-C", "link-arg=/PDBALTPATH:sada-setup.pdb",
-  "-C", "link-arg=/DYNAMICBASE",
-  "-C", "link-arg=/HIGHENTROPYVA",
-  "-C", "link-arg=/NXCOMPAT",
+  # The setup runs from Downloads, where a planted DLL must not be loaded.
+  "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
 ]

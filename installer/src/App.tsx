@@ -8,6 +8,9 @@ interface EnvInfo {
   isUpgrade: boolean;
   installedVersion: string | null;
   targetVersion: string;
+  desktopShortcut: boolean;
+  startMenuShortcut: boolean;
+  launchStartup: boolean;
 }
 
 interface ProgressPayload {
@@ -23,8 +26,11 @@ const COPY = {
     upgrade: "Express Upgrade",
     installing: "Installing...",
     doneTitle: "Sada is ready",
-    doneSub: "Installed cleanly to your Windows environment.",
+    doneSub: "Launch it and look for it on your taskbar.",
     launch: "Launch Sada",
+    failed: "Sada could not be installed",
+    failedHint: "Close Sada if it is running, then try again.",
+    retry: "Try Again",
     close: "Close",
     dest: "Install Folder",
     desktop: "Desktop shortcut",
@@ -44,8 +50,11 @@ const COPY = {
     upgrade: "ترقية سريعة",
     installing: "جارٍ التثبيت...",
     doneTitle: "صدى جاهز الآن",
-    doneSub: "تم التثبيت بنجاح في بيئة ويندوز.",
+    doneSub: "شغّله وستجده على شريط المهام.",
     launch: "تشغيل صدى",
+    failed: "تعذّر تثبيت صدى",
+    failedHint: "أغلق صدى إن كان يعمل، ثم أعد المحاولة.",
+    retry: "إعادة المحاولة",
     close: "إغلاق",
     dest: "مجلد التثبيت",
     desktop: "اختصار على سطح المكتب",
@@ -73,7 +82,12 @@ export function App() {
   const [errMsg, setErrMsg] = useState("");
 
   useEffect(() => {
-    void invoke<EnvInfo>("get_env_info").then(setEnv);
+    void invoke<EnvInfo>("get_env_info").then((info) => {
+      setEnv(info);
+      setDesktop(info.desktopShortcut);
+      setStartMenu(info.startMenuShortcut);
+      setStartup(info.launchStartup);
+    });
     const unlisten = listen<ProgressPayload>("setup://progress", (e) => {
       setProgress(e.payload);
     });
@@ -81,6 +95,10 @@ export function App() {
       void unlisten.then((u) => u());
     };
   }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   const t = COPY[lang];
   const isRtl = lang === "ar";
@@ -91,7 +109,6 @@ export function App() {
     try {
       await invoke("run_install", {
         options: {
-          destDir: env.defaultDir,
           desktopShortcut: desktop,
           startMenuShortcut: startMenu,
           launchStartup: startup,
@@ -141,7 +158,7 @@ export function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-[16px] font-bold text-white">{t.title}</h1>
               <span className="rounded-full bg-[#E6B95E]/15 px-2 py-0.5 text-[10px] font-semibold text-[#E6B95E]">
-                v{env?.targetVersion ?? "1.0.0"}
+                {env ? `v${env.targetVersion}` : "…"}
               </span>
             </div>
             <p className="text-[11.5px] text-white/50">{t.subtitle}</p>
@@ -158,6 +175,7 @@ export function App() {
           </button>
           <button
             type="button"
+            aria-label={t.close}
             onClick={() => void invoke("close_setup")}
             className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-white/70 hover:bg-white/12 hover:text-white"
           >
@@ -171,8 +189,12 @@ export function App() {
         {phase === "ready" && (
           <div className="flex h-full flex-col justify-between">
             <div>
-              <div className="text-[11px] font-semibold text-white/45">{t.dest}</div>
-              <div className="mt-1 truncate rounded-xl border border-white/8 bg-[#151924] px-3 py-2 text-[12px] text-white/80">
+              <div className="text-[11px] font-semibold text-white/60">{t.dest}</div>
+              <div
+                dir="ltr"
+                title={env?.defaultDir}
+                className="mt-1 truncate rounded-xl border border-white/8 bg-[#151924] px-3 py-2 text-[12px] text-white/80"
+              >
                 {env?.defaultDir ?? "..."}
               </div>
             </div>
@@ -189,6 +211,8 @@ export function App() {
           <div className="flex h-full flex-col items-center justify-center gap-4">
             <div className="w-full overflow-hidden rounded-full bg-white/10 h-2">
               <div
+                role="progressbar"
+                aria-valuenow={progress.percent}
                 className="h-full rounded-full bg-[#E6B95E] transition-all duration-200"
                 style={{ width: `${progress.percent}%` }}
               />
@@ -211,21 +235,26 @@ export function App() {
         )}
 
         {phase === "error" && (
-          <div className="flex h-full flex-col items-center justify-center text-center text-rose-300">
-            <p className="text-[12.5px]">{errMsg}</p>
+          <div role="alert" className="flex h-full flex-col items-center justify-center text-center">
+            <h2 className="text-[16px] font-bold text-rose-300">{t.failed}</h2>
+            <p className="mt-1 text-[12px] text-white/75">{t.failedHint}</p>
+            <p dir="ltr" className="mt-3 max-w-full text-[11px] break-words text-white/55 select-text">
+              {errMsg}
+            </p>
           </div>
         )}
       </main>
 
       {/* Footer */}
       <footer className="flex items-center justify-end gap-2.5">
-        {phase === "ready" && (
+        {(phase === "ready" || phase === "error") && (
           <button
             type="button"
+            disabled={!env}
             onClick={() => void startInstall()}
             className="rounded-xl bg-[#E6B95E] px-5 py-2.5 text-[13px] font-bold text-[#07080C] transition-transform hover:scale-[1.02] active:scale-[0.98]"
           >
-            {env?.isUpgrade ? t.upgrade : t.install}
+            {phase === "error" ? t.retry : env?.isUpgrade ? t.upgrade : t.install}
           </button>
         )}
         {phase === "done" && env && (
@@ -239,7 +268,7 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => void invoke("launch_installed", { destDir: env.defaultDir })}
+              onClick={() => void invoke("launch_installed")}
               className="rounded-xl bg-[#E6B95E] px-5 py-2 text-[12.5px] font-bold text-[#07080C]"
             >
               {t.launch}
@@ -263,10 +292,13 @@ function CheckItem({
   return (
     <button
       type="button"
+      role="checkbox"
+      aria-checked={checked}
       onClick={() => onChange(!checked)}
       className="flex items-center gap-2.5 text-start text-[12.5px] text-white/80 hover:text-white"
     >
       <span
+        aria-hidden="true"
         className={`flex h-4 w-4 items-center justify-center rounded border text-[10px] ${
           checked
             ? "border-[#E6B95E] bg-[#E6B95E] text-[#07080C]"

@@ -21,7 +21,7 @@ use state::{AppSettings, Language, ThemeId, load_settings, save_settings, sync_s
 use taskbar_bar::{BarRenderState, NativeBarHandle, parse_hex_argb, spawn_native_bar};
 use window_fx::{
     RectPx, apply_flyout_styles, bar_fits, bar_size, compute_flyout_position,
-    compute_taskbar_bar_position, flyout_size, probe_taskbar_geometry,
+    compute_taskbar_bar_position, flyout_size, is_foreground, probe_taskbar_geometry,
 };
 
 const BAR_WIDTH_LOGICAL: f64 = 248.0;
@@ -278,7 +278,14 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
             if let Ok(mut g) = c.last_flyout_blur.lock() {
                 *g = Some(Instant::now());
             }
-            let _ = flyout_win.close();
+            // Focus jumps between the window and its page while it loads, so look again in a moment.
+            let win = flyout_win.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                if !win.hwnd().is_ok_and(|h| is_foreground(h.0 as _)) {
+                    let _ = win.close();
+                }
+            });
         }
     });
 

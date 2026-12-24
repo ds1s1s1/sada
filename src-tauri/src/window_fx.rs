@@ -392,6 +392,12 @@ fn covers_taskbar_monitor(window: &RectPx, style: u32, monitor: &RectPx) -> bool
     !maximized && window.contains(monitor)
 }
 
+/// No foreground window at all (lock screen, a window just closing) is not another window.
+pub fn is_foreground(hwnd: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    fg.is_null() || fg == hwnd
+}
+
 /// True if a fullscreen app or game covers the monitor the taskbar is on.
 pub fn is_fullscreen_foreground(monitor: &RectPx) -> bool {
     let _dpi_guard = PerMonitorDpiGuard::enter();

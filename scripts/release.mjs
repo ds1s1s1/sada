@@ -26,6 +26,7 @@ const target = process.env.CARGO_TARGET_DIR ?? path.join(root, "src-tauri", "tar
 const exe = path.join(target, "release", "sada.exe");
 run(`node installer/scripts/build-setup.mjs "${exe}" release-out/Sada-Setup.exe`, root);
 
+fs.rmSync(path.join(out, "remap.toml"));
 const leaked = ["Sada-Setup.exe", exe].filter((file) => {
   const bytes = fs.readFileSync(path.resolve(out, file));
   return bytes.includes(os.homedir()) || bytes.includes(os.homedir().replaceAll("\\", "/"));

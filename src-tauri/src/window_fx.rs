@@ -14,9 +14,14 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYOUTRTL, WS_EX_TOOLWINDOW,
+    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
+    WS_EX_LAYOUTRTL, WS_EX_TOOLWINDOW, WS_MAXIMIZE,
+};
+
+use crate::{
+    BAR_HEIGHT_LOGICAL, BAR_WIDTH_LOGICAL, FLYOUT_HEIGHT_LOGICAL, FLYOUT_WIDTH_LOGICAL,
 };
 
 /// RAII guard enforcing Per-Monitor V2 DPI awareness for physical-pixel Win32 queries.
@@ -63,6 +68,13 @@ impl RectPx {
     pub const fn is_valid(&self) -> bool {
         self.right > self.left && self.bottom > self.top
     }
+
+    pub const fn contains(&self, other: &RectPx) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
 }
 
 impl From<RECT> for RectPx {
@@ -96,15 +108,32 @@ fn is_rtl_ui_language() -> bool {
     matches!(primary, 0x01 | 0x0D | 0x20 | 0x29)
 }
 
+pub fn find_taskbar() -> HWND {
+    let class = to_wide_null("Shell_TrayWnd");
+    unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
+}
+
+/// True when `upper` is in front of `lower`.
+pub fn is_above(upper: HWND, lower: HWND) -> bool {
+    let mut next = lower;
+    // The window order can change during the walk, so it has an end.
+    for _ in 0..1000 {
+        next = unsafe { GetWindow(next, GW_HWNDPREV) };
+        if next.is_null() || next == upper {
+            break;
+        }
+    }
+    !upper.is_null() && next == upper
+}
+
 /// Inspects real Windows taskbar (`Shell_TrayWnd` + `TrayNotifyWnd`), primary monitor
 /// `rcMonitor` & `rcWork`, DPI scale, and RTL/LTR layout in true physical pixels.
 pub fn probe_taskbar_geometry() -> TaskbarGeometry {
     let _dpi_guard = PerMonitorDpiGuard::enter();
     unsafe {
-        let tray_cls = to_wide_null("Shell_TrayWnd");
         let notify_cls = to_wide_null("TrayNotifyWnd");
 
-        let tray_hwnd = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
+        let tray_hwnd = find_taskbar();
         let hmon = if !tray_hwnd.is_null() {
             MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTOPRIMARY)
         } else {
@@ -224,6 +253,20 @@ fn derive_taskbar_from_workarea(monitor: RectPx, work: RectPx, dpi_scale: f64) -
     }
 }
 
+/// Physical widget size. Windows 10 with small icons has a taskbar lower than the widget.
+pub fn bar_size(geom: &TaskbarGeometry) -> (i32, i32) {
+    let w = (BAR_WIDTH_LOGICAL * geom.dpi_scale).round() as i32;
+    let h = (BAR_HEIGHT_LOGICAL * geom.dpi_scale).round() as i32;
+    (w, h.min(geom.taskbar.height()))
+}
+
+/// The widget has no place on a vertical taskbar, nor while an auto-hide taskbar is slid away.
+pub fn bar_fits(geom: &TaskbarGeometry, bar: &RectPx) -> bool {
+    geom.taskbar.width() >= geom.taskbar.height()
+        && geom.taskbar.contains(bar)
+        && geom.monitor.contains(bar)
+}
+
 /// Computes physical `(x, y)` placing the inline Clear Glass widget vertically centered
 /// inside the Windows Taskbar strip, beside the tray chevron.
 pub fn compute_taskbar_bar_position(
@@ -239,9 +282,9 @@ pub fn compute_taskbar_bar_position(
     let raw_x = match saved_offset_x {
         Some(offset) => {
             if geom.is_rtl {
-                tb.left + offset
+                tb.left.saturating_add(offset)
             } else {
-                tb.right - phys_w - offset
+                (tb.right - phys_w).saturating_sub(offset)
             }
         }
         None => {
@@ -273,6 +316,15 @@ pub fn bar_x_to_offset(geom: &TaskbarGeometry, x: i32, phys_w: i32) -> i32 {
     }
 }
 
+/// Logical flyout size, shorter where the screen is too low for all of it (it scrolls inside).
+pub fn flyout_size(geom: &TaskbarGeometry) -> (f64, f64) {
+    let room = |px: i32| (f64::from(px) / geom.dpi_scale).floor() - 24.0;
+    (
+        FLYOUT_WIDTH_LOGICAL.min(room(geom.work.width())),
+        FLYOUT_HEIGHT_LOGICAL.min(room(geom.work.height())),
+    )
+}
+
 /// Computes physical `(x, y)` for the Flyout anchored to the detected RTL/LTR tray side,
 /// strictly clamped 100% inside `rcWork` using actual physical `(phys_w, phys_h)`.
 pub fn compute_flyout_position(geom: &TaskbarGeometry, phys_w: i32, phys_h: i32) -> (i32, i32) {
@@ -285,7 +337,8 @@ pub fn compute_flyout_position(geom: &TaskbarGeometry, phys_w: i32, phys_h: i32)
 
     let min_y = w.top + margin;
     let max_y = (w.bottom - phys_h - margin).max(min_y);
-    let taskbar_at_top = geom.taskbar.bottom <= w.top + 4;
+    let taskbar_at_top = geom.taskbar.width() >= geom.taskbar.height()
+        && geom.taskbar.top + geom.taskbar.bottom < geom.monitor.top + geom.monitor.bottom;
     let raw_y = if taskbar_at_top { min_y } else { max_y };
 
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
@@ -318,8 +371,29 @@ pub fn apply_flyout_styles(hwnd: HWND) {
     }
 }
 
-/// Returns true if a non-shell foreground window covers its entire monitor (fullscreen app/game).
-pub fn is_fullscreen_foreground() -> bool {
+/// Start, search, task view and the desktop can cover the screen while the taskbar stays usable.
+fn is_shell_window_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+    )
+}
+
+fn covers_taskbar_monitor(window: &RectPx, style: u32, monitor: &RectPx) -> bool {
+    // With an auto-hide taskbar a maximized window fills the screen too, but is not fullscreen.
+    let maximized = style & WS_MAXIMIZE != 0 && style & WS_CAPTION == WS_CAPTION;
+    !maximized && window.contains(monitor)
+}
+
+/// True if a fullscreen app or game covers the monitor the taskbar is on.
+pub fn is_fullscreen_foreground(monitor: &RectPx) -> bool {
     let _dpi_guard = PerMonitorDpiGuard::enter();
     unsafe {
         let fg = GetForegroundWindow();
@@ -327,28 +401,16 @@ pub fn is_fullscreen_foreground() -> bool {
             return false;
         }
         let mut cls = [0u16; 64];
-        let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
-        if len > 0 {
-            let name = String::from_utf16_lossy(&cls[..len as usize]);
-            if matches!(
-                name.as_str(),
-                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-            ) {
-                return false;
-            }
+        let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        if is_shell_window_class(&String::from_utf16_lossy(&cls[..len])) {
+            return false;
         }
         let mut wr: RECT = std::mem::zeroed();
         if GetWindowRect(fg, &mut wr) == 0 {
             return false;
         }
-        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(hmon, &mut mi) == 0 {
-            return false;
-        }
-        let mr = mi.rcMonitor;
-        wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        covers_taskbar_monitor(&RectPx::from(wr), style, monitor)
     }
 }
 
@@ -402,40 +464,150 @@ mod tests {
         }
     }
 
+    const SCALES: [f64; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RectPx {
+        RectPx { left, top, right, bottom }
+    }
+
+    fn placed(geom: &TaskbarGeometry, offset: Option<i32>) -> RectPx {
+        let (w, h) = bar_size(geom);
+        let (x, y) = compute_taskbar_bar_position(geom, w, h, offset);
+        rect(x, y, x + w, y + h)
+    }
+
+    fn placed_flyout(geom: &TaskbarGeometry) -> RectPx {
+        let (w, h) = flyout_size(geom);
+        let (w, h) = ((w * geom.dpi_scale).round() as i32, (h * geom.dpi_scale).round() as i32);
+        let (x, y) = compute_flyout_position(geom, w, h);
+        rect(x, y, x + w, y + h)
+    }
+
     #[test]
     fn taskbar_bar_stays_inside_taskbar_ltr_and_rtl() {
-        for (rtl, scale) in [(false, 1.0), (true, 1.0), (false, 2.0), (true, 1.5)] {
-            let geom = sample_geom(rtl, scale);
-            let pw = (248.0 * scale).round() as i32;
-            let ph = (34.0 * scale).round() as i32;
-            let (x, y) = compute_taskbar_bar_position(&geom, pw, ph, None);
-            assert!(x >= geom.taskbar.left);
-            assert!(x + pw <= geom.taskbar.right);
-            assert!(y >= geom.taskbar.top);
-            assert!(y + ph <= geom.taskbar.bottom);
+        for scale in SCALES {
+            for rtl in [false, true] {
+                let geom = sample_geom(rtl, scale);
+                let bar = placed(&geom, None);
+                assert!(bar_fits(&geom, &bar), "{scale} {rtl} {bar:?}");
+                let clear = if rtl {
+                    bar.left >= geom.tray_notify.right
+                } else {
+                    bar.right <= geom.tray_notify.left
+                };
+                assert!(clear, "covers the tray icons at {scale}");
+            }
         }
     }
 
     #[test]
-    fn flyout_always_clamped_inside_work_area() {
-        for (rtl, scale) in [(false, 1.0), (true, 1.0), (false, 2.0), (true, 2.0)] {
-            let geom = sample_geom(rtl, scale);
-            let pw = (384.0 * scale).round() as i32;
-            let ph = (584.0 * scale).round() as i32;
-            let (x, y) = compute_flyout_position(&geom, pw, ph);
-            assert!(x >= geom.work.left);
-            assert!(x + pw <= geom.work.right);
-            assert!(y >= geom.work.top);
-            assert!(y + ph <= geom.work.bottom);
+    fn any_saved_offset_keeps_the_bar_on_the_taskbar() {
+        for offset in [i32::MIN, -500, 0, 300, 5_000, i32::MAX] {
+            for rtl in [false, true] {
+                let geom = sample_geom(rtl, 1.0);
+                assert!(bar_fits(&geom, &placed(&geom, Some(offset))), "{offset}");
+            }
         }
+    }
+
+    #[test]
+    fn small_icon_taskbar_shrinks_the_bar() {
+        let mut geom = sample_geom(false, 1.0);
+        geom.taskbar.top = geom.taskbar.bottom - 30;
+        assert_eq!(bar_size(&geom), (248, 30));
+        assert!(bar_fits(&geom, &placed(&geom, None)));
+    }
+
+    #[test]
+    fn hidden_and_vertical_taskbars_have_no_widget() {
+        let mut slid_away = sample_geom(false, 1.0);
+        slid_away.taskbar = rect(0, 1078, 1920, 1126);
+        slid_away.tray_notify = rect(1700, 1078, 1920, 1126);
+        assert!(!bar_fits(&slid_away, &placed(&slid_away, None)));
+
+        let mut left_edge = sample_geom(false, 1.0);
+        left_edge.taskbar = rect(0, 0, 62, 1080);
+        assert!(!bar_fits(&left_edge, &placed(&left_edge, None)));
+    }
+
+    #[test]
+    fn second_monitor_with_negative_coordinates_works() {
+        let mut geom = sample_geom(false, 1.0);
+        for r in [&mut geom.monitor, &mut geom.work, &mut geom.taskbar, &mut geom.tray_notify] {
+            r.left -= 1920;
+            r.right -= 1920;
+            r.top -= 300;
+            r.bottom -= 300;
+        }
+        assert!(bar_fits(&geom, &placed(&geom, None)));
+        assert!(geom.work.contains(&placed_flyout(&geom)));
+    }
+
+    #[test]
+    fn flyout_fits_low_and_scaled_screens() {
+        for (w, h) in [(1920, 1080), (1366, 768), (1280, 720), (3840, 2160), (1080, 1920)] {
+            for scale in SCALES {
+                let mut geom = sample_geom(false, scale);
+                let top = h - (48.0 * scale) as i32;
+                geom.monitor = rect(0, 0, w, h);
+                geom.work = rect(0, 0, w, top);
+                geom.taskbar = rect(0, top, w, h);
+                assert!(geom.work.contains(&placed_flyout(&geom)), "{w}x{h} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn flyout_opens_next_to_a_top_taskbar() {
+        let mut geom = sample_geom(false, 1.0);
+        geom.taskbar = rect(0, 0, 1920, 48);
+        geom.work = rect(0, 48, 1920, 1080);
+        assert_eq!(placed_flyout(&geom).top, 60);
+        // Auto-hide leaves the work area at full size.
+        geom.work = geom.monitor;
+        assert_eq!(placed_flyout(&geom).top, 12);
+    }
+
+    #[test]
+    fn flyout_opens_on_the_tray_side() {
+        assert_eq!(placed_flyout(&sample_geom(true, 1.0)).left, 12);
+        assert_eq!(placed_flyout(&sample_geom(false, 1.0)).right, 1908);
     }
 
     #[test]
     fn offset_roundtrip_is_consistent() {
-        let geom = sample_geom(false, 1.5);
-        let pw = 372;
-        let offset = 350;
-        let (x, _) = compute_taskbar_bar_position(&geom, pw, 51, Some(offset));
-        assert_eq!(bar_x_to_offset(&geom, x, pw), offset);
+        for rtl in [false, true] {
+            let geom = sample_geom(rtl, 1.5);
+            let (x, _) = compute_taskbar_bar_position(&geom, 372, 51, Some(350));
+            assert_eq!(bar_x_to_offset(&geom, x, 372), 350);
+        }
+    }
+
+    #[test]
+    fn missing_taskbar_is_guessed_from_the_work_area() {
+        let monitor = rect(0, 0, 1920, 1080);
+        let guess = |work| derive_taskbar_from_workarea(monitor, work, 1.0);
+        assert_eq!(guess(rect(0, 0, 1920, 1032)), rect(0, 1032, 1920, 1080));
+        assert_eq!(guess(rect(0, 48, 1920, 1080)), rect(0, 0, 1920, 48));
+        assert_eq!(guess(monitor), rect(0, 1032, 1920, 1080));
+    }
+
+    #[test]
+    fn only_fullscreen_on_the_taskbar_monitor_hides_the_widget() {
+        let main = rect(0, 0, 1920, 1080);
+        let popup = 0x9000_0000; // WS_POPUP | WS_VISIBLE
+        assert!(covers_taskbar_monitor(&main, popup, &main));
+        assert!(!covers_taskbar_monitor(&rect(1920, 0, 3840, 1080), popup, &main));
+        assert!(!covers_taskbar_monitor(&rect(0, 0, 1920, 1032), popup, &main));
+        let maximized = popup | WS_MAXIMIZE | WS_CAPTION;
+        assert!(!covers_taskbar_monitor(&rect(-8, -8, 1928, 1088), maximized, &main));
+    }
+
+    #[test]
+    fn start_menu_does_not_count_as_fullscreen() {
+        assert!(is_shell_window_class("Windows.UI.Core.CoreWindow"));
+        assert!(is_shell_window_class("Shell_TrayWnd"));
+        assert!(!is_shell_window_class("UnityWndClass"));
+        assert!(!is_shell_window_class(""));
     }
 }

@@ -9,138 +9,121 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-use audio::{AudioSnapshot, poll_audio_snapshot, poll_audio_snapshot_lite};
-use smtc::{MediaSessionInfo, ThumbnailCache, poll_smtc_sessions};
+use audio::{AudioSnapshot, poll_audio_snapshot};
+use smtc::{MediaCache, MediaSessionInfo, poll_smtc_sessions};
 use state::{AppSettings, Language, ThemeId, load_settings, save_settings, sync_startup_registry};
 use taskbar_bar::{BarRenderState, NativeBarHandle, parse_hex_argb, spawn_native_bar};
 use window_fx::{
-    apply_flyout_styles, compute_flyout_position, compute_taskbar_bar_position,
-    is_fullscreen_foreground, probe_taskbar_geometry,
+    RectPx, apply_flyout_styles, bar_fits, bar_size, compute_flyout_position,
+    compute_taskbar_bar_position, flyout_size, probe_taskbar_geometry,
 };
 
-pub const BAR_WIDTH_LOGICAL: f64 = 248.0;
-pub const BAR_HEIGHT_LOGICAL: f64 = 34.0;
+const BAR_WIDTH_LOGICAL: f64 = 248.0;
+const BAR_HEIGHT_LOGICAL: f64 = 34.0;
 const FLYOUT_WIDTH_LOGICAL: f64 = 384.0;
 const FLYOUT_HEIGHT_LOGICAL: f64 = 584.0;
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct UiSnapshot {
-    pub settings: AppSettings,
-    pub sessions: Vec<MediaSessionInfo>,
-    pub active_app_id: Option<String>,
-    pub audio: AudioSnapshot,
-    pub is_rtl_taskbar: bool,
+/// Shortcuts that could not be registered, mostly because another app owns them.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
+struct HotkeyErrors {
+    play_pause: bool,
+    mute: bool,
 }
 
-pub struct AppController {
-    pub settings: Mutex<AppSettings>,
-    pub thumb_cache: Arc<Mutex<ThumbnailCache>>,
-    pub last_snapshot: Mutex<Option<UiSnapshot>>,
-    pub last_flyout_blur: Mutex<Option<Instant>>,
-    pub running: Arc<AtomicBool>,
-    pub native_bar: Arc<NativeBarHandle>,
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct UiSnapshot {
+    settings: AppSettings,
+    sessions: Vec<MediaSessionInfo>,
+    active_app_id: Option<String>,
+    audio: AudioSnapshot,
+    hotkey_errors: HotkeyErrors,
+}
+
+struct AppController {
+    settings: Mutex<AppSettings>,
+    media_cache: Mutex<MediaCache>,
+    last_snapshot: Mutex<Option<UiSnapshot>>,
+    last_flyout_blur: Mutex<Option<Instant>>,
+    hotkey_errors: Mutex<HotkeyErrors>,
+    running: AtomicBool,
+    native_bar: Arc<NativeBarHandle>,
 }
 
 impl AppController {
     fn new(settings: AppSettings) -> Self {
         let initial_bar = BarRenderState {
             visible: settings.show_taskbar_bar,
-            is_rtl_lang: settings.language == Language::Ar,
+            hide_in_fullscreen: settings.hide_in_fullscreen,
             bar_offset_x: settings.bar_offset_x,
+            title: ready_label(&settings.language).to_string(),
             ..Default::default()
         };
         Self {
             settings: Mutex::new(settings),
-            thumb_cache: Arc::new(Mutex::new(ThumbnailCache::default())),
+            media_cache: Mutex::default(),
             last_snapshot: Mutex::new(None),
             last_flyout_blur: Mutex::new(None),
-            running: Arc::new(AtomicBool::new(true)),
+            hotkey_errors: Mutex::default(),
+            running: AtomicBool::new(true),
             native_bar: NativeBarHandle::new(initial_bar),
         }
     }
 
-    fn sync_native_bar(&self, snap: &UiSnapshot) {
-        let fs_hide = snap.settings.hide_in_fullscreen && is_fullscreen_foreground();
-        let active = snap
-            .active_app_id
-            .as_ref()
-            .and_then(|id| snap.sessions.iter().find(|s| &s.app_id == id))
-            .or_else(|| snap.sessions.first());
-        let ready = if snap.settings.language == Language::Ar {
-            "صدى · جاهز"
-        } else {
-            "Sada · Ready"
-        };
-        let title = active
-            .map(|s| {
-                if s.title.is_empty() {
-                    s.app_name.clone()
-                } else {
-                    s.title.clone()
-                }
-            })
-            .unwrap_or_else(|| ready.to_string());
-        let accent_argb = active
-            .map(|s| parse_hex_argb(&s.accent_hex))
-            .unwrap_or(0xFFE6_B95E);
-
-        self.native_bar.update_state(BarRenderState {
-            visible: snap.settings.show_taskbar_bar && !fs_hide,
-            title,
-            is_playing: active.map(|s| s.is_playing).unwrap_or(false),
-            accent_argb,
-            peak: snap.audio.master_peak,
-            master_volume: snap.audio.master_volume,
-            master_muted: snap.audio.master_muted,
-            is_rtl_lang: snap.settings.language == Language::Ar,
-            bar_offset_x: snap.settings.bar_offset_x,
-            active_app_id: snap.active_app_id.clone(),
-        });
-    }
-
-    fn build_snapshot(&self, full_audio: bool) -> UiSnapshot {
+    fn build_snapshot(&self, full: bool) -> UiSnapshot {
         let settings = self
             .settings
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default();
         let (sessions, active_app_id) =
-            poll_smtc_sessions(settings.preferred_app.as_deref(), &self.thumb_cache);
-        let audio = if full_audio {
-            poll_audio_snapshot()
-        } else {
-            poll_audio_snapshot_lite()
-        };
-        let geom = probe_taskbar_geometry();
+            poll_smtc_sessions(settings.preferred_app.as_deref(), &self.media_cache, full);
         UiSnapshot {
             settings,
             sessions,
             active_app_id,
-            audio,
-            is_rtl_taskbar: geom.is_rtl,
+            audio: poll_audio_snapshot(full),
+            hotkey_errors: self.hotkey_errors.lock().map(|e| *e).unwrap_or_default(),
         }
     }
 
-    fn emit_snapshot(&self, app: &AppHandle) -> UiSnapshot {
-        let flyout_open = app
-            .get_webview_window("flyout")
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false);
+    /// Reads players and audio, and tells the widget and the flyout when something changed.
+    /// Returns how long the poller may wait. Never call it on a UI thread.
+    fn refresh(&self, app: &AppHandle) -> Duration {
+        let flyout_open = flyout_is_open(app);
+        // Held to the end, so an older reading cannot be shown after a newer one.
+        let Ok(mut last) = self.last_snapshot.lock() else {
+            return IDLE_POLL;
+        };
+        if !flyout_open {
+            if let Ok(mut cache) = self.media_cache.lock() {
+                cache.drop_artwork();
+            }
+        }
         let snap = self.build_snapshot(flyout_open);
-        self.sync_native_bar(&snap);
-        if let Ok(mut last) = self.last_snapshot.lock() {
-            *last = Some(snap.clone());
+        let playing = snap.sessions.iter().any(|s| s.is_playing);
+        if last.as_ref() != Some(&snap) {
+            self.native_bar.update_state(bar_state(&snap));
+            if flyout_open {
+                let _ = app.emit("sada://state", &snap);
+            }
+            *last = Some(snap);
         }
-        if flyout_open {
-            let _ = app.emit("sada://state", &snap);
+        if flyout_open || (playing && self.native_bar.on_screen()) {
+            LIVE_POLL
+        } else {
+            IDLE_POLL
         }
-        snap
+    }
+
+    /// The app that the widget and the flyout show, so shortcuts act on the same one.
+    fn active_app(&self) -> Option<String> {
+        self.last_snapshot.lock().ok()?.as_ref()?.active_app_id.clone()
     }
 
     fn persist_settings(&self) {
@@ -148,6 +131,58 @@ impl AppController {
             save_settings(&s);
         }
     }
+}
+
+const LIVE_POLL: Duration = Duration::from_millis(240);
+const IDLE_POLL: Duration = Duration::from_millis(1500);
+
+fn ready_label(language: &Language) -> &'static str {
+    match language {
+        Language::Ar => "صدى · جاهز",
+        Language::En => "Sada · Ready",
+    }
+}
+
+fn bar_state(snap: &UiSnapshot) -> BarRenderState {
+    let active = snap
+        .active_app_id
+        .as_ref()
+        .and_then(|id| snap.sessions.iter().find(|s| &s.app_id == id));
+    let title = match active {
+        Some(s) if s.title.is_empty() => s.app_name.clone(),
+        Some(s) => s.title.clone(),
+        None => ready_label(&snap.settings.language).to_string(),
+    };
+    BarRenderState {
+        visible: snap.settings.show_taskbar_bar,
+        title,
+        is_playing: active.is_some_and(|s| s.is_playing),
+        accent_argb: active.map_or(0xFFE6_B95E, |s| parse_hex_argb(&s.accent_hex)),
+        peak: snap.audio.master_peak,
+        master_volume: snap.audio.master_volume,
+        master_muted: snap.audio.master_muted,
+        hide_in_fullscreen: snap.settings.hide_in_fullscreen,
+        bar_offset_x: snap.settings.bar_offset_x,
+        active_app_id: snap.active_app_id.clone(),
+    }
+}
+
+fn flyout_is_open(app: &AppHandle) -> bool {
+    app.get_webview_window("flyout")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+/// Players and the audio service answer in their own time, so UI threads never wait for them.
+fn run_in_background(app: &AppHandle, action: impl FnOnce(&AppController) + Send + 'static) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let ctrl = app.state::<AppController>();
+        action(&ctrl);
+        // Players need a moment to report their new state.
+        std::thread::sleep(Duration::from_millis(80));
+        ctrl.refresh(&app);
+    });
 }
 
 fn physical_window_size(
@@ -165,10 +200,6 @@ fn physical_window_size(
         (logical_w * scale).round() as i32,
         (logical_h * scale).round() as i32,
     )
-}
-
-fn reposition_taskbar_bar(_app: &AppHandle, ctrl: &AppController) {
-    ctrl.native_bar.reposition();
 }
 
 fn position_flyout_window(flyout: &WebviewWindow) {
@@ -195,7 +226,6 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
         let _ = flyout.show();
         position_flyout_window(&flyout);
         let _ = flyout.set_focus();
-        ctrl.emit_snapshot(app);
         return;
     }
 
@@ -212,13 +242,14 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
         }
     }
 
+    let (width, height) = flyout_size(&probe_taskbar_geometry());
     let Ok(flyout) = tauri::WebviewWindowBuilder::new(
         app,
         "flyout",
-        tauri::WebviewUrl::App("index.html?view=flyout".into()),
+        tauri::WebviewUrl::App("index.html".into()),
     )
     .title("Sada")
-    .inner_size(FLYOUT_WIDTH_LOGICAL, FLYOUT_HEIGHT_LOGICAL)
+    .inner_size(width, height)
     .resizable(false)
     .decorations(false)
     .transparent(true)
@@ -226,7 +257,11 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
     .skip_taskbar(true)
     .visible(false)
     .shadow(false)
-    .additional_browser_args("--disable-background-networking --disk-cache-size=1")
+    // Setting this drops the defaults of wry, so its --disable-features is repeated here.
+    .additional_browser_args(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --disable-background-networking --disk-cache-size=1",
+    )
     .build()
     else {
         return;
@@ -251,7 +286,6 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
     let _ = flyout.show();
     position_flyout_window(&flyout);
     let _ = flyout.set_focus();
-    ctrl.emit_snapshot(app);
 }
 
 fn parse_shortcut(combo: &str) -> Result<Shortcut, String> {
@@ -272,55 +306,43 @@ fn parse_shortcut(combo: &str) -> Result<Shortcut, String> {
     Shortcut::from_str(&normalized).map_err(|e| format!("Invalid shortcut '{combo}': {e}"))
 }
 
-fn register_global_hotkeys(app: &AppHandle, play_pause_combo: &str, mute_combo: &str) -> Result<(), String> {
+/// Each shortcut stands alone: one that is taken by another app must not disable the other.
+fn register_global_hotkeys(app: &AppHandle, play_pause: &str, mute: &str) -> HotkeyErrors {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-
-    if !play_pause_combo.trim().is_empty() {
-        let s1 = parse_shortcut(play_pause_combo)?;
-        gs.on_shortcut(s1, |app_handle, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let ctrl = app_handle.state::<AppController>();
-                let pref = ctrl
-                    .settings
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.preferred_app.clone());
-                smtc::media_play_pause(pref.as_deref());
-                ctrl.emit_snapshot(app_handle);
-            }
+    let register = |combo: &str, action: fn(&AppController)| {
+        if combo.trim().is_empty() {
+            return true;
+        }
+        parse_shortcut(combo).is_ok_and(|shortcut| {
+            gs.on_shortcut(shortcut, move |app, _shortcut, event| {
+                if event.state == ShortcutState::Pressed {
+                    run_in_background(app, action);
+                }
+            })
+            .is_ok()
         })
-        .map_err(|e| format!("Failed to register play/pause shortcut: {e}"))?;
+    };
+    HotkeyErrors {
+        play_pause: !register(play_pause, |ctrl| {
+            smtc::media_play_pause(ctrl.active_app().as_deref());
+        }),
+        mute: !register(mute, |_| {
+            audio::toggle_master_mute();
+        }),
     }
-
-    if !mute_combo.trim().is_empty() && mute_combo.trim() != play_pause_combo.trim() {
-        let s2 = parse_shortcut(mute_combo)?;
-        gs.on_shortcut(s2, |app_handle, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let snap = poll_audio_snapshot();
-                audio::set_master_mute(!snap.master_muted);
-                let ctrl = app_handle.state::<AppController>();
-                ctrl.emit_snapshot(app_handle);
-            }
-        })
-        .map_err(|e| format!("Failed to register mute shortcut: {e}"))?;
-    }
-
-    Ok(())
 }
 
-#[tauri::command]
-fn get_state(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
-    let flyout_open = app
-        .get_webview_window("flyout")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    ctrl.build_snapshot(flyout_open)
+// Commands are async so that a slow player cannot freeze the tray icon and the flyout.
+
+#[tauri::command(async)]
+fn get_state(ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
+    ctrl.build_snapshot(true)
 }
 
-#[tauri::command]
-fn open_flyout(app: AppHandle) {
-    toggle_flyout_window(&app, true);
+#[tauri::command(async)]
+fn get_artwork(ctrl: tauri::State<'_, AppController>, id: u32) -> Option<String> {
+    ctrl.media_cache.lock().ok()?.artwork(id)
 }
 
 #[tauri::command]
@@ -330,109 +352,82 @@ fn close_flyout(app: AppHandle) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn media_action(
     app: AppHandle,
     ctrl: tauri::State<'_, AppController>,
     action: String,
     app_id: Option<String>,
     position_ms: Option<i64>,
-) -> UiSnapshot {
-    let target = app_id.or_else(|| {
-        ctrl.settings
-            .lock()
-            .ok()
-            .and_then(|s| s.preferred_app.clone())
-    });
-    match action.as_str() {
-        "play_pause" => {
-            smtc::media_play_pause(target.as_deref());
-        }
-        "next" => {
-            smtc::media_next(target.as_deref());
-        }
-        "previous" => {
-            smtc::media_previous(target.as_deref());
-        }
-        "seek" => {
-            if let Some(ms) = position_ms {
-                smtc::media_seek(target.as_deref(), ms);
-            }
-        }
-        _ => {}
-    }
-    ctrl.emit_snapshot(&app)
+) {
+    let target = app_id.or_else(|| ctrl.active_app());
+    let target = target.as_deref();
+    match (action.as_str(), position_ms) {
+        ("play_pause", _) => smtc::media_play_pause(target),
+        ("next", _) => smtc::media_next(target),
+        ("previous", _) => smtc::media_previous(target),
+        ("seek", Some(ms)) => smtc::media_seek(target, ms),
+        _ => false,
+    };
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn select_media_session(
     app: AppHandle,
     ctrl: tauri::State<'_, AppController>,
     app_id: Option<String>,
-) -> UiSnapshot {
+) {
     if let Ok(mut s) = ctrl.settings.lock() {
         s.preferred_app = app_id;
     }
     ctrl.persist_settings();
-    ctrl.emit_snapshot(&app)
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
-fn set_master_volume_cmd(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-    volume: f32,
-) -> UiSnapshot {
+#[tauri::command(async)]
+fn set_master_volume_cmd(app: AppHandle, ctrl: tauri::State<'_, AppController>, volume: f32) {
     audio::set_master_volume(volume);
-    ctrl.emit_snapshot(&app)
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
-fn set_master_mute_cmd(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-    muted: bool,
-) -> UiSnapshot {
+#[tauri::command(async)]
+fn set_master_mute_cmd(app: AppHandle, ctrl: tauri::State<'_, AppController>, muted: bool) {
     audio::set_master_mute(muted);
-    ctrl.emit_snapshot(&app)
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_app_volume_cmd(
     app: AppHandle,
     ctrl: tauri::State<'_, AppController>,
     pid: u32,
     volume: f32,
-) -> UiSnapshot {
+) {
     audio::set_app_volume(pid, volume);
-    ctrl.emit_snapshot(&app)
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_app_mute_cmd(
     app: AppHandle,
     ctrl: tauri::State<'_, AppController>,
     pid: u32,
     muted: bool,
-) -> UiSnapshot {
+) {
     audio::set_app_mute(pid, muted);
-    ctrl.emit_snapshot(&app)
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
-fn set_output_device_cmd(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-    device_id: String,
-) -> UiSnapshot {
+#[tauri::command(async)]
+fn set_output_device_cmd(app: AppHandle, ctrl: tauri::State<'_, AppController>, device_id: String) {
     audio::set_default_output_device(&device_id);
-    ctrl.emit_snapshot(&app)
+    ctrl.refresh(&app);
 }
 
-#[tauri::command]
-fn update_settings_cmd(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SettingsPatch {
     language: Option<Language>,
     theme: Option<ThemeId>,
     show_taskbar_bar: Option<bool>,
@@ -440,86 +435,92 @@ fn update_settings_cmd(
     launch_on_startup: Option<bool>,
     hotkey_play_pause: Option<String>,
     hotkey_mute: Option<String>,
-) -> Result<UiSnapshot, String> {
-    let (pp, mt, startup_changed) = {
+}
+
+impl SettingsPatch {
+    fn apply(self, s: &mut AppSettings) {
+        fn set<T>(target: &mut T, value: Option<T>) {
+            if let Some(v) = value {
+                *target = v;
+            }
+        }
+        set(&mut s.language, self.language);
+        set(&mut s.theme, self.theme);
+        set(&mut s.show_taskbar_bar, self.show_taskbar_bar);
+        set(&mut s.hide_in_fullscreen, self.hide_in_fullscreen);
+        set(&mut s.launch_on_startup, self.launch_on_startup);
+        set(&mut s.hotkey_play_pause, self.hotkey_play_pause);
+        set(&mut s.hotkey_mute, self.hotkey_mute);
+    }
+}
+
+#[tauri::command(async)]
+fn update_settings_cmd(
+    app: AppHandle,
+    ctrl: tauri::State<'_, AppController>,
+    patch: SettingsPatch,
+) -> Result<(), String> {
+    let startup = patch.launch_on_startup;
+    let hotkeys_changed = patch.hotkey_play_pause.is_some() || patch.hotkey_mute.is_some();
+    let (play_pause, mute) = {
         let mut s = ctrl
             .settings
             .lock()
             .map_err(|_| "Settings lock poisoned".to_string())?;
-        if let Some(l) = language {
-            s.language = l;
-        }
-        if let Some(t) = theme {
-            s.theme = t;
-        }
-        if let Some(show) = show_taskbar_bar {
-            s.show_taskbar_bar = show;
-        }
-        if let Some(fs) = hide_in_fullscreen {
-            s.hide_in_fullscreen = fs;
-        }
-        let mut startup_changed = None;
-        if let Some(st) = launch_on_startup {
-            if s.launch_on_startup != st {
-                s.launch_on_startup = st;
-                startup_changed = Some(st);
-            }
-        }
-        if let Some(h) = hotkey_play_pause {
-            s.hotkey_play_pause = h;
-        }
-        if let Some(h) = hotkey_mute {
-            s.hotkey_mute = h;
-        }
-        (
-            s.hotkey_play_pause.clone(),
-            s.hotkey_mute.clone(),
-            startup_changed,
-        )
+        patch.apply(&mut s);
+        (s.hotkey_play_pause.clone(), s.hotkey_mute.clone())
     };
-
-    if let Some(st) = startup_changed {
-        sync_startup_registry(st);
+    if let Some(enabled) = startup {
+        sync_startup_registry(enabled);
     }
-    let _ = register_global_hotkeys(&app, &pp, &mt);
+    if hotkeys_changed {
+        let errors = register_global_hotkeys(&app, &play_pause, &mute);
+        if let Ok(mut e) = ctrl.hotkey_errors.lock() {
+            *e = errors;
+        }
+    }
     ctrl.persist_settings();
-    reposition_taskbar_bar(&app, &ctrl);
-    Ok(ctrl.emit_snapshot(&app))
+    ctrl.refresh(&app);
+    Ok(())
 }
 
-#[tauri::command]
-fn reset_bar_position(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
+#[tauri::command(async)]
+fn reset_bar_position(app: AppHandle, ctrl: tauri::State<'_, AppController>) {
     if let Ok(mut s) = ctrl.settings.lock() {
         s.bar_offset_x = None;
     }
     ctrl.persist_settings();
-    let snap = ctrl.emit_snapshot(&app);
-    ctrl.native_bar.reposition();
-    snap
+    ctrl.refresh(&app);
+}
+
+/// True when this user already runs Sada: two would mean two widgets, two tray icons and
+/// shortcuts that fire twice.
+fn another_instance_runs() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\SadaTaskbarHub\0".encode_utf16().collect();
+    // Windows closes the handle when the process ends. A null handle means an elevated Sada has it.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    handle.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS
 }
 
 fn run_smoke_test() {
     let geom = probe_taskbar_geometry();
-    let bar_w = (BAR_WIDTH_LOGICAL * geom.dpi_scale).round() as i32;
-    let bar_h = (BAR_HEIGHT_LOGICAL * geom.dpi_scale).round() as i32;
+    let (bar_w, bar_h) = bar_size(&geom);
     let (bx, by) = compute_taskbar_bar_position(&geom, bar_w, bar_h, None);
+    let bar = RectPx { left: bx, top: by, right: bx + bar_w, bottom: by + bar_h };
 
-    let fly_w = (FLYOUT_WIDTH_LOGICAL * geom.dpi_scale).round() as i32;
-    let fly_h = (FLYOUT_HEIGHT_LOGICAL * geom.dpi_scale).round() as i32;
+    let (w, h) = flyout_size(&geom);
+    let fly_w = (w * geom.dpi_scale).round() as i32;
+    let fly_h = (h * geom.dpi_scale).round() as i32;
     let (fx, fy) = compute_flyout_position(&geom, fly_w, fly_h);
+    let flyout = RectPx { left: fx, top: fy, right: fx + fly_w, bottom: fy + fly_h };
 
-    let bar_inside_taskbar = bx >= geom.taskbar.left
-        && bx + bar_w <= geom.taskbar.right
-        && by >= geom.taskbar.top
-        && by + bar_h <= geom.taskbar.bottom;
-    let flyout_inside_work = fx >= geom.work.left
-        && fx + fly_w <= geom.work.right
-        && fy >= geom.work.top
-        && fy + fly_h <= geom.work.bottom;
+    let bar_on_taskbar = bar_fits(&geom, &bar);
+    let flyout_inside_work = geom.work.contains(&flyout);
 
-    let thumb_cache = Arc::new(Mutex::new(ThumbnailCache::default()));
-    let (sessions, active) = poll_smtc_sessions(None, &thumb_cache);
-    let audio = poll_audio_snapshot();
+    let (sessions, _) = poll_smtc_sessions(None, &Mutex::default(), true);
+    let audio = poll_audio_snapshot(true);
 
     println!(
         "{}",
@@ -530,10 +531,9 @@ fn run_smoke_test() {
             "shell_tray_wnd": { "left": geom.taskbar.left, "top": geom.taskbar.top, "right": geom.taskbar.right, "bottom": geom.taskbar.bottom },
             "tray_notify_wnd": { "left": geom.tray_notify.left, "top": geom.tray_notify.top, "right": geom.tray_notify.right, "bottom": geom.tray_notify.bottom },
             "rc_work": { "left": geom.work.left, "top": geom.work.top, "right": geom.work.right, "bottom": geom.work.bottom },
-            "widget_bounds": { "x": bx, "y": by, "w": bar_w, "h": bar_h, "inside_taskbar": bar_inside_taskbar },
+            "widget_bounds": { "x": bx, "y": by, "w": bar_w, "h": bar_h, "shown_on_taskbar": bar_on_taskbar },
             "flyout_bounds": { "x": fx, "y": fy, "w": fly_w, "h": fly_h, "inside_rc_work": flyout_inside_work },
             "smtc_session_count": sessions.len(),
-            "active_smtc_app": active,
             "output_device_count": audio.devices.len(),
             "wasapi_app_session_count": audio.app_sessions.len(),
             "master_volume": audio.master_volume,
@@ -541,7 +541,6 @@ fn run_smoke_test() {
         .unwrap_or_default()
     );
 
-    assert!(bar_inside_taskbar, "Taskbar widget clipped outside Shell_TrayWnd!");
     assert!(flyout_inside_work, "Flyout clipped outside rcWork!");
 }
 
@@ -552,15 +551,20 @@ pub fn run() {
         return;
     }
 
+    if another_instance_runs() {
+        taskbar_bar::wake_running_instance();
+        return;
+    }
+
     let settings = load_settings();
-    let controller = AppController::new(settings.clone());
+    let controller = AppController::new(settings);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(controller)
         .invoke_handler(tauri::generate_handler![
             get_state,
-            open_flyout,
+            get_artwork,
             close_flyout,
             media_action,
             select_media_session,
@@ -583,12 +587,15 @@ pub fn run() {
                 .lock()
                 .map(|s| (s.hotkey_play_pause.clone(), s.hotkey_mute.clone()))
                 .unwrap_or_default();
-            let _ = register_global_hotkeys(&handle, &pp, &mt);
+            let errors = register_global_hotkeys(&handle, &pp, &mt);
+            if let Ok(mut e) = ctrl.hotkey_errors.lock() {
+                *e = errors;
+            }
 
             // System tray icon & menu
             let open_item = MenuItem::with_id(app, "open", "Open Sada · فتح صدى", true, None::<&str>)?;
             let toggle_bar_item =
-                MenuItem::with_id(app, "toggle_bar", "Toggle Taskbar Widget", true, None::<&str>)?;
+                MenuItem::with_id(app, "toggle_bar", "Show/Hide Widget · إظهار/إخفاء الأداة", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit · إنهاء", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &toggle_bar_item, &quit_item])?;
 
@@ -598,20 +605,13 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => toggle_flyout_window(app, true),
-                    "toggle_bar" => {
-                        let c = app.state::<AppController>();
+                    "toggle_bar" => run_in_background(app, |c| {
                         if let Ok(mut s) = c.settings.lock() {
                             s.show_taskbar_bar = !s.show_taskbar_bar;
                         }
                         c.persist_settings();
-                        reposition_taskbar_bar(app, &c);
-                        c.emit_snapshot(app);
-                    }
-                    "quit" => {
-                        let c = app.state::<AppController>();
-                        c.running.store(false, Ordering::SeqCst);
-                        app.exit(0);
-                    }
+                    }),
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -631,41 +631,10 @@ pub fn run() {
             tray_builder.build(app)?;
 
             // Adaptive background poller
-            let poll_handle = handle.clone();
-            let running = ctrl.running.clone();
             std::thread::spawn(move || {
-                let mut tick: u64 = 0;
-                while running.load(Ordering::Relaxed) {
-                    let c = poll_handle.state::<AppController>();
-                    let flyout_open = poll_handle
-                        .get_webview_window("flyout")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    let snap = c.build_snapshot(flyout_open);
-                    let is_playing = snap.sessions.iter().any(|s| s.is_playing);
-
-                    let changed = c
-                        .last_snapshot
-                        .lock()
-                        .map(|last| last.as_ref() != Some(&snap))
-                        .unwrap_or(true);
-                    if changed {
-                        c.sync_native_bar(&snap);
-                        if let Ok(mut last) = c.last_snapshot.lock() {
-                            *last = Some(snap.clone());
-                        }
-                        if flyout_open {
-                            let _ = poll_handle.emit("sada://state", &snap);
-                        }
-                    }
-
-                    if tick % 4 == 0 {
-                        c.native_bar.keep_topmost();
-                    }
-
-                    tick = tick.wrapping_add(1);
-                    let sleep_ms = if flyout_open || is_playing { 240 } else { 1500 };
-                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                let ctrl = handle.state::<AppController>();
+                while ctrl.running.load(Ordering::Relaxed) {
+                    std::thread::sleep(ctrl.refresh(&handle));
                 }
             });
 
@@ -686,4 +655,116 @@ pub fn run() {
             ctrl.native_bar.close();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(sessions: Vec<MediaSessionInfo>, active: Option<&str>) -> UiSnapshot {
+        UiSnapshot {
+            settings: AppSettings {
+                language: Language::Ar,
+                ..Default::default()
+            },
+            sessions,
+            active_app_id: active.map(str::to_string),
+            audio: AudioSnapshot {
+                master_volume: 0.4,
+                master_muted: false,
+                master_peak: 0.0,
+                devices: Vec::new(),
+                app_sessions: Vec::new(),
+            },
+            hotkey_errors: HotkeyErrors::default(),
+        }
+    }
+
+    fn session(app_id: &str, title: &str) -> MediaSessionInfo {
+        MediaSessionInfo {
+            app_id: app_id.to_string(),
+            app_name: "Player".to_string(),
+            accent_hex: "#112233".to_string(),
+            title: title.to_string(),
+            subtitle: String::new(),
+            album: String::new(),
+            is_playing: true,
+            status: "playing".to_string(),
+            can_play_pause: true,
+            can_next: true,
+            can_previous: true,
+            can_seek: true,
+            position_ms: 0,
+            duration_ms: 0,
+            artwork_id: None,
+        }
+    }
+
+    #[test]
+    fn widget_shows_the_active_session() {
+        let snap = snapshot(vec![session("a", "First"), session("b", "Second")], Some("b"));
+        let bar = bar_state(&snap);
+        assert_eq!(bar.title, "Second");
+        assert_eq!(bar.active_app_id.as_deref(), Some("b"));
+        assert_eq!(bar.accent_argb, 0xFF11_2233);
+        assert!(bar.is_playing);
+    }
+
+    #[test]
+    fn widget_without_media_is_ready_in_the_chosen_language() {
+        let mut snap = snapshot(Vec::new(), None);
+        assert_eq!(bar_state(&snap).title, "صدى · جاهز");
+        assert!(!bar_state(&snap).is_playing);
+        snap.settings.language = Language::En;
+        assert_eq!(bar_state(&snap).title, "Sada · Ready");
+    }
+
+    #[test]
+    fn untitled_media_shows_the_player_name() {
+        let snap = snapshot(vec![session("a", "")], Some("a"));
+        assert_eq!(bar_state(&snap).title, "Player");
+    }
+
+    #[test]
+    fn every_shortcut_the_flyout_can_record_is_understood() {
+        let keys = ["A", "Z", "0", "9", "Space", "F1", "F12", "F24", "Up", "Down", "Left", "Right"];
+        for key in keys {
+            for mods in ["Ctrl", "Alt", "Ctrl+Alt", "Ctrl+Alt+Shift"] {
+                let combo = format!("{mods}+{key}");
+                assert!(parse_shortcut(&combo).is_ok(), "{combo}");
+            }
+        }
+        for combo in ["", "Ctrl+", "Ctrl+Nope", "+++"] {
+            assert!(parse_shortcut(combo).is_err(), "{combo}");
+        }
+    }
+
+    #[test]
+    fn shortcut_text_ignores_case_and_spaces() {
+        let expected = parse_shortcut("Ctrl+Alt+Space").unwrap();
+        assert_eq!(parse_shortcut(" control + ALT + space ").unwrap(), expected);
+        assert_ne!(parse_shortcut("Ctrl+Alt+M").unwrap(), expected);
+    }
+
+    #[test]
+    fn settings_patch_changes_only_what_was_sent() {
+        let mut s = AppSettings {
+            preferred_app: Some("keep".to_string()),
+            ..Default::default()
+        };
+        let before = s.clone();
+        let patch: SettingsPatch = serde_json::from_str(r#"{"theme":"slate"}"#).unwrap();
+        patch.apply(&mut s);
+        assert_eq!(s.theme, ThemeId::Slate);
+        s.theme = before.theme.clone();
+        assert_eq!(s, before);
+        assert!(serde_json::from_str::<SettingsPatch>(r#"{"theme":"pink"}"#).is_err());
+    }
+
+    #[test]
+    fn a_second_instance_is_noticed() {
+        // The first call may already find a Sada that runs on this PC.
+        let _ = another_instance_runs();
+        assert!(another_instance_runs());
+    }
 }

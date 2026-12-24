@@ -1,15 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capabilities for Sada flyout and taskbar widget",
+  "description": "The flyout only listens for state events. App commands need no permission here",
   "windows": ["flyout"],
-  "permissions": [
-    "core:default",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "core:window:allow-outer-position",
-    "core:event:default",
-    "global-shortcut:default"
-  ]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

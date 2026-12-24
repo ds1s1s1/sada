@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use windows::core::{Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateExpired, IAudioSessionControl2,
@@ -12,7 +14,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, CLSCTX_ALL, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -43,18 +45,79 @@ pub struct AudioSnapshot {
     pub app_sessions: Vec<AppAudioSession>,
 }
 
-fn ensure_com() {
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-            // Best effort; callers handle COM errors gracefully
-        }
-    }
+/// Keeps the process-wide COM apartment alive, so no thread has to open and close its own.
+pub(crate) fn ensure_com() {
+    static MTA: Once = Once::new();
+    MTA.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
 }
 
 fn create_enumerator() -> Option<IMMDeviceEnumerator> {
     ensure_com();
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
+}
+
+/// The default output, kept open between polls. Asking Windows which one is the default takes
+/// about 3 ms and reading it 0.05 ms, so the question is asked less often than the peak.
+struct Output {
+    checked: Instant,
+    enumerator: IMMDeviceEnumerator,
+    id: String,
+    volume: IAudioEndpointVolume,
+    meter: IAudioMeterInformation,
+}
+
+// SAFETY: audio endpoint objects live in the multithreaded apartment that `ensure_com` opens.
+unsafe impl Send for Output {}
+
+static OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+
+impl Output {
+    fn open(enumerator: IMMDeviceEnumerator) -> Option<Self> {
+        unsafe {
+            let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            Some(Self {
+                checked: Instant::now(),
+                id: read_device_id(&dev),
+                volume: dev.Activate(CLSCTX_ALL, None).ok()?,
+                meter: dev.Activate(CLSCTX_ALL, None).ok()?,
+                enumerator,
+            })
+        }
+    }
+
+    fn is_still_default(&mut self) -> bool {
+        const RECHECK: Duration = Duration::from_secs(1);
+        if self.checked.elapsed() < RECHECK {
+            return true;
+        }
+        self.checked = Instant::now();
+        unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .is_ok_and(|dev| read_device_id(&dev) == self.id)
+    }
+
+    /// Volume, mute and peak, or nothing once the device is gone.
+    fn read(&self) -> Option<(f32, bool, f32)> {
+        unsafe {
+            let volume = self.volume.GetMasterVolumeLevelScalar().ok()?;
+            let muted = self.volume.GetMute().ok()?.as_bool();
+            let peak = self.meter.GetPeakValue().ok()?;
+            Some((volume.clamp(0.0, 1.0), muted, peak.clamp(0.0, 1.0)))
+        }
+    }
+}
+
+fn read_master() -> Option<(f32, bool, f32)> {
+    let mut output = OUTPUT.lock().ok()?;
+    if !output.as_mut().is_some_and(Output::is_still_default) {
+        *output = create_enumerator().and_then(Output::open);
+    }
+    let reading = output.as_ref()?.read();
+    if reading.is_none() {
+        *output = None;
+    }
+    reading
 }
 
 fn read_device_id(dev: &IMMDevice) -> String {
@@ -116,61 +179,22 @@ fn resolve_process_name(pid: u32) -> String {
     }
 }
 
-pub fn poll_audio_snapshot_lite() -> AudioSnapshot {
-    let Some(enumerator) = create_enumerator() else {
-        return AudioSnapshot {
-            master_volume: 1.0,
-            master_muted: false,
-            master_peak: 0.0,
-            devices: Vec::new(),
-            app_sessions: Vec::new(),
-        };
+/// `full` adds the output devices and the per-app mixer, which only the flyout shows.
+pub fn poll_audio_snapshot(full: bool) -> AudioSnapshot {
+    // Full volume when there is no output to ask.
+    let (master_volume, master_muted, master_peak) = read_master().unwrap_or((1.0, false, 0.0));
+    let mut snapshot = AudioSnapshot {
+        master_volume,
+        master_muted,
+        master_peak,
+        devices: Vec::new(),
+        app_sessions: Vec::new(),
     };
-
-    unsafe {
-        let default_dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok();
-        let (master_volume, master_muted, master_peak) = if let Some(ref dev) = default_dev {
-            let ep_vol: Option<IAudioEndpointVolume> = dev.Activate(CLSCTX_ALL, None).ok();
-            let vol = ep_vol
-                .as_ref()
-                .and_then(|v| v.GetMasterVolumeLevelScalar().ok())
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            let muted = ep_vol
-                .as_ref()
-                .and_then(|v| v.GetMute().ok())
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            let meter: Option<IAudioMeterInformation> = dev.Activate(CLSCTX_ALL, None).ok();
-            let peak = meter
-                .as_ref()
-                .and_then(|m| m.GetPeakValue().ok())
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            (vol, muted, peak)
-        } else {
-            (1.0, false, 0.0)
-        };
-
-        AudioSnapshot {
-            master_volume,
-            master_muted,
-            master_peak,
-            devices: Vec::new(),
-            app_sessions: Vec::new(),
-        }
+    if !full {
+        return snapshot;
     }
-}
-
-pub fn poll_audio_snapshot() -> AudioSnapshot {
     let Some(enumerator) = create_enumerator() else {
-        return AudioSnapshot {
-            master_volume: 1.0,
-            master_muted: false,
-            master_peak: 0.0,
-            devices: Vec::new(),
-            app_sessions: Vec::new(),
-        };
+        return snapshot;
     };
 
     unsafe {
@@ -179,31 +203,7 @@ pub fn poll_audio_snapshot() -> AudioSnapshot {
             .ok();
         let default_id = default_dev.as_ref().map(read_device_id).unwrap_or_default();
 
-        let (master_volume, master_muted, master_peak) = if let Some(ref dev) = default_dev {
-            let ep_vol: Option<IAudioEndpointVolume> = dev.Activate(CLSCTX_ALL, None).ok();
-            let vol = ep_vol
-                .as_ref()
-                .and_then(|v| v.GetMasterVolumeLevelScalar().ok())
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            let muted = ep_vol
-                .as_ref()
-                .and_then(|v| v.GetMute().ok())
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            let meter: Option<IAudioMeterInformation> = dev.Activate(CLSCTX_ALL, None).ok();
-            let peak = meter
-                .as_ref()
-                .and_then(|m| m.GetPeakValue().ok())
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            (vol, muted, peak)
-        } else {
-            (1.0, false, 0.0)
-        };
-
         // Enumerate active output devices
-        let mut devices = Vec::new();
         if let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
             let count = col.GetCount().unwrap_or(0);
             for i in 0..count {
@@ -213,7 +213,7 @@ pub fn poll_audio_snapshot() -> AudioSnapshot {
                         continue;
                     }
                     let name = read_device_name(&dev);
-                    devices.push(AudioDeviceInfo {
+                    snapshot.devices.push(AudioDeviceInfo {
                         is_default: id == default_id,
                         id,
                         name,
@@ -240,7 +240,9 @@ pub fn poll_audio_snapshot() -> AudioSnapshot {
                         let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                             continue;
                         };
-                        let pid = ctrl2.GetProcessId().unwrap_or(0);
+                        let Ok(pid) = ctrl2.GetProcessId() else {
+                            continue;
+                        };
                         let Ok(simple_vol) = ctrl.cast::<ISimpleAudioVolume>() else {
                             continue;
                         };
@@ -274,54 +276,58 @@ pub fn poll_audio_snapshot() -> AudioSnapshot {
             }
         }
 
-        let mut app_sessions: Vec<AppAudioSession> = by_pid.into_values().collect();
-        app_sessions.sort_by(|a, b| {
-            // Active audio first, then System Sounds last, then alphabetical
-            (a.pid == 0)
-                .cmp(&(b.pid == 0))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        snapshot.app_sessions = by_pid.into_values().collect();
+        sort_sessions(&mut snapshot.app_sessions);
+    }
+    snapshot
+}
 
-        AudioSnapshot {
-            master_volume,
-            master_muted,
-            master_peak,
-            devices,
-            app_sessions,
-        }
+/// Alphabetical, with System Sounds (pid 0) last.
+fn sort_sessions(sessions: &mut [AppAudioSession]) {
+    sessions.sort_by_key(|s| (s.pid == 0, s.name.to_lowercase(), s.pid));
+}
+
+fn default_endpoint_volume() -> Option<IAudioEndpointVolume> {
+    let enumerator = create_enumerator()?;
+    unsafe {
+        let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        dev.Activate(CLSCTX_ALL, None).ok()
     }
 }
 
 pub fn set_master_volume(volume: f32) -> bool {
-    let Some(enumerator) = create_enumerator() else {
-        return false;
-    };
-    unsafe {
-        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return false;
-        };
-        let Ok(ep_vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
-            return false;
-        };
-        ep_vol
-            .SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null())
+    default_endpoint_volume().is_some_and(|v| unsafe {
+        v.SetMasterVolumeLevelScalar(volume.clamp(0.0, 1.0), std::ptr::null())
             .is_ok()
+    })
+}
+
+/// 4% per wheel notch. Touchpads send many small parts of a notch.
+fn volume_after_wheel(current: f32, wheel_delta: i16) -> f32 {
+    (current + 0.04 * f32::from(wheel_delta) / 120.0).clamp(0.0, 1.0)
+}
+
+/// Starts from the volume the device has right now. A remembered value could belong to other
+/// speakers and make headphones suddenly loud.
+pub fn step_master_volume(wheel_delta: i16) -> Option<f32> {
+    let endpoint = default_endpoint_volume()?;
+    unsafe {
+        let next = volume_after_wheel(endpoint.GetMasterVolumeLevelScalar().ok()?, wheel_delta);
+        endpoint.SetMasterVolumeLevelScalar(next, std::ptr::null()).ok()?;
+        Some(next)
     }
 }
 
 pub fn set_master_mute(muted: bool) -> bool {
-    let Some(enumerator) = create_enumerator() else {
-        return false;
-    };
-    unsafe {
-        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return false;
-        };
-        let Ok(ep_vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
-            return false;
-        };
-        ep_vol.SetMute(muted, std::ptr::null()).is_ok()
-    }
+    default_endpoint_volume().is_some_and(|v| unsafe { v.SetMute(muted, std::ptr::null()).is_ok() })
+}
+
+pub fn toggle_master_mute() -> bool {
+    default_endpoint_volume().is_some_and(|v| unsafe {
+        v.GetMute()
+            .and_then(|muted| v.SetMute(!muted.as_bool(), std::ptr::null()))
+            .is_ok()
+    })
 }
 
 pub fn set_app_volume(target_pid: u32, volume: f32) -> bool {
@@ -421,6 +427,65 @@ pub fn set_default_output_device(device_id: &str) -> bool {
         let r1 = (vtbl.set_default_endpoint)(cfg.0.as_raw(), pcw, eConsole.0 as u32);
         let r2 = (vtbl.set_default_endpoint)(cfg.0.as_raw(), pcw, eMultimedia.0 as u32);
         let r3 = (vtbl.set_default_endpoint)(cfg.0.as_raw(), pcw, eCommunications.0 as u32);
+        if let Ok(mut output) = OUTPUT.lock() {
+            *output = None;
+        }
         r1.is_ok() && r2.is_ok() && r3.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(pid: u32, name: &str) -> AppAudioSession {
+        AppAudioSession {
+            pid,
+            name: name.to_string(),
+            volume: 1.0,
+            muted: false,
+            peak: 0.0,
+        }
+    }
+
+    #[test]
+    fn one_wheel_notch_is_four_percent() {
+        assert!((volume_after_wheel(0.50, 120) - 0.54).abs() < 1e-6);
+        assert!((volume_after_wheel(0.50, -120) - 0.46).abs() < 1e-6);
+        assert!((volume_after_wheel(0.50, 360) - 0.62).abs() < 1e-6);
+    }
+
+    #[test]
+    fn touchpad_scrolling_adds_up_to_one_notch() {
+        let volume = (0..12).fold(0.50, |v, _| volume_after_wheel(v, 10));
+        assert!((volume - 0.54).abs() < 1e-4, "{volume}");
+        assert_eq!(volume_after_wheel(0.50, 0), 0.50);
+    }
+
+    #[test]
+    fn wheel_stops_at_both_ends() {
+        assert_eq!(volume_after_wheel(0.99, 1200), 1.0);
+        assert_eq!(volume_after_wheel(0.01, i16::MIN), 0.0);
+    }
+
+    #[test]
+    fn mixer_order_is_stable_with_system_sounds_last() {
+        let mut list = [app(0, "System Sounds"), app(9, "zoom"), app(7, "Game"), app(3, "game")];
+        sort_sessions(&mut list);
+        assert_eq!(list.each_ref().map(|s| s.pid), [3, 7, 9, 0]);
+    }
+
+    #[test]
+    fn process_names_survive_missing_processes() {
+        assert_eq!(resolve_process_name(0), "System Sounds");
+        assert_eq!(resolve_process_name(u32::MAX), format!("App #{}", u32::MAX));
+        assert!(!resolve_process_name(std::process::id()).is_empty());
+    }
+
+    #[test]
+    fn com_works_on_threads_that_never_opened_it() {
+        ensure_com();
+        let created = std::thread::spawn(|| create_enumerator().is_some());
+        assert!(created.join().unwrap());
     }
 }

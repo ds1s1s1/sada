@@ -1,8 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use windows::Win32::Graphics::GdiPlus::{
@@ -16,14 +15,15 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
     GdiplusStartupInput, GpBrush, GpFont, GpFontFamily, GpGraphics, GpPath,
     GpSolidFill, GpStringFormat, PixelOffsetModeHighQuality, SmoothingModeAntiAlias,
-    StringAlignmentCenter, StringAlignmentNear, StringFormatFlagsNoWrap,
+    StringAlignmentCenter, StringAlignmentNear, StringFormatFlagsDirectionRightToLeft,
+    StringFormatFlagsNoWrap,
     StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
 };
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    RGBQUAD, ReleaseDC, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HDC, RGBQUAD,
+    SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,19 +31,30 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowRect, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, HWND_TOPMOST, IDC_HAND,
+    AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetMessageW, GetWindowRect, KillTimer, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, HWND_TOPMOST,
+    IDC_HAND,
 };
 
-use crate::window_fx::{bar_x_to_offset, compute_taskbar_bar_position, probe_taskbar_geometry};
-use crate::{BAR_HEIGHT_LOGICAL, BAR_WIDTH_LOGICAL};
+use crate::state::taskbar_is_light;
+use crate::window_fx::{
+    bar_fits, bar_size, bar_x_to_offset, compute_taskbar_bar_position, find_taskbar, is_above,
+    is_fullscreen_foreground, probe_taskbar_geometry, RectPx,
+};
 
+const WINDOW_CLASS: &str = "SadaTaskbarBarWnd";
 const WM_APP_SYNC: u32 = WM_APP + 1;
-const WM_APP_REPOS: u32 = WM_APP + 2;
+const WM_APP_OPEN_FLYOUT: u32 = WM_APP + 2;
+/// Explorer does not announce taskbar moves, new tray icons or auto-hide, so the widget looks.
+const TIMER_FOLLOW: usize = 1;
+const FOLLOW_MS: u32 = 250;
+const TIMER_VOLUME: usize = 2;
+const VOLUME_MS: u32 = 1100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarRenderState {
@@ -54,7 +65,7 @@ pub struct BarRenderState {
     pub peak: f32,
     pub master_volume: f32,
     pub master_muted: bool,
-    pub is_rtl_lang: bool,
+    pub hide_in_fullscreen: bool,
     pub bar_offset_x: Option<i32>,
     pub active_app_id: Option<String>,
 }
@@ -69,7 +80,7 @@ impl Default for BarRenderState {
             peak: 0.0,
             master_volume: 1.0,
             master_muted: false,
-            is_rtl_lang: false,
+            hide_in_fullscreen: true,
             bar_offset_x: None,
             active_app_id: None,
         }
@@ -78,14 +89,16 @@ impl Default for BarRenderState {
 
 pub struct NativeBarHandle {
     hwnd: AtomicIsize,
-    state: Arc<Mutex<BarRenderState>>,
+    on_screen: AtomicBool,
+    state: Mutex<BarRenderState>,
 }
 
 impl NativeBarHandle {
     pub fn new(initial: BarRenderState) -> Arc<Self> {
         Arc::new(Self {
             hwnd: AtomicIsize::new(0),
-            state: Arc::new(Mutex::new(initial)),
+            on_screen: AtomicBool::new(false),
+            state: Mutex::new(initial),
         })
     }
 
@@ -101,63 +114,68 @@ impl NativeBarHandle {
             false
         };
         if changed {
-            let raw = self.hwnd.load(Ordering::Relaxed);
-            if raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(raw as HWND, WM_APP_SYNC, 0, 0);
-                }
+            self.post(WM_APP_SYNC);
+        }
+    }
+
+    fn post(&self, msg: u32) {
+        let raw = self.hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(raw as HWND, msg, 0, 0);
             }
         }
     }
 
-    pub fn reposition(&self) {
-        let raw = self.hwnd.load(Ordering::Relaxed);
-        if raw != 0 {
-            unsafe {
-                let _ = PostMessageW(raw as HWND, WM_APP_REPOS, 0, 0);
-            }
-        }
+    /// False while the widget is turned off, or hidden by a fullscreen app or the taskbar.
+    pub fn on_screen(&self) -> bool {
+        self.on_screen.load(Ordering::Relaxed)
     }
 
-    pub fn keep_topmost(&self) {
-        let raw = self.hwnd.load(Ordering::Relaxed);
-        if raw != 0 {
-            unsafe {
-                let _ = SetWindowPos(
-                    raw as HWND,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+    fn set_offset(&self, offset: Option<i32>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.bar_offset_x = offset;
         }
     }
 
     pub fn close(&self) {
-        let raw = self.hwnd.load(Ordering::Relaxed);
-        if raw != 0 {
-            unsafe {
-                let _ = PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
-            }
+        self.post(WM_CLOSE);
+    }
+}
+
+/// Asks the Sada that is already running to open its flyout.
+pub fn wake_running_instance() {
+    let class = to_wide_null(WINDOW_CLASS);
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        if !hwnd.is_null() {
+            AllowSetForegroundWindow(u32::MAX);
+            PostMessageW(hwnd, WM_APP_OPEN_FLYOUT, 0, 0);
         }
     }
+}
+
+/// What the pointer and Windows add to the picture, besides the shared state.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Look {
+    hovered: bool,
+    hover_btn: i32, // 0=none, 1=prev, 2=play, 3=next
+    show_volume: bool,
+    light_taskbar: bool,
 }
 
 struct WindowCtx {
     app: AppHandle,
     bar: Arc<NativeBarHandle>,
-    hovered: bool,
-    hover_btn: i32, // 0=none, 1=prev, 2=play, 3=next
+    look: Look,
     tracking_leave: bool,
+    following: bool,
     dragging: bool,
     drag_moved: bool,
     drag_start_screen_x: i32,
     drag_last_screen_x: i32,
-    vol_toast_until: Option<Instant>,
     dpi_scale: f64,
+    pos: (i32, i32),
     phys_w: i32,
     phys_h: i32,
 }
@@ -187,7 +205,7 @@ pub fn spawn_native_bar(app: AppHandle, bar: Arc<NativeBarHandle>) {
             let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
 
             let hinst = GetModuleHandleW(std::ptr::null());
-            let cls_name = to_wide_null("SadaTaskbarBarWnd");
+            let cls_name = to_wide_null(WINDOW_CLASS);
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_DBLCLKS,
@@ -204,26 +222,20 @@ pub fn spawn_native_bar(app: AppHandle, bar: Arc<NativeBarHandle>) {
             };
             RegisterClassExW(&wc);
 
-            let geom = probe_taskbar_geometry();
-            let phys_w = (BAR_WIDTH_LOGICAL * geom.dpi_scale).round() as i32;
-            let phys_h = (BAR_HEIGHT_LOGICAL * geom.dpi_scale).round() as i32;
-            let offset_x = bar.state.lock().ok().and_then(|s| s.bar_offset_x);
-            let (x, y) = compute_taskbar_bar_position(&geom, phys_w, phys_h, offset_x);
-
             let ctx = Box::new(WindowCtx {
                 app,
                 bar: bar.clone(),
-                hovered: false,
-                hover_btn: 0,
+                look: Look::default(),
                 tracking_leave: false,
+                following: false,
                 dragging: false,
                 drag_moved: false,
                 drag_start_screen_x: 0,
                 drag_last_screen_x: 0,
-                vol_toast_until: None,
-                dpi_scale: geom.dpi_scale,
-                phys_w,
-                phys_h,
+                dpi_scale: 1.0,
+                pos: (0, 0),
+                phys_w: 1,
+                phys_h: 1,
             });
             let ctx_ptr = Box::into_raw(ctx);
 
@@ -233,10 +245,10 @@ pub fn spawn_native_bar(app: AppHandle, bar: Arc<NativeBarHandle>) {
                 cls_name.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
-                x,
-                y,
-                phys_w,
-                phys_h,
+                0,
+                0,
+                1,
+                1,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinst,
@@ -245,11 +257,7 @@ pub fn spawn_native_bar(app: AppHandle, bar: Arc<NativeBarHandle>) {
 
             if !hwnd.is_null() {
                 bar.hwnd.store(hwnd as isize, Ordering::SeqCst);
-                let visible = bar.state.lock().map(|s| s.visible).unwrap_or(true);
-                render_layered(hwnd, &*ctx_ptr);
-                if visible {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                }
+                refresh(hwnd, &mut *ctx_ptr, true);
 
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -268,9 +276,75 @@ pub fn spawn_native_bar(app: AppHandle, bar: Arc<NativeBarHandle>) {
     });
 }
 
-fn hit_test_button(ctx: &WindowCtx, x: i32) -> i32 {
-    let s = ctx.dpi_scale as f32;
-    let right = ctx.phys_w as f32;
+/// Puts the widget where the taskbar is now, at its size, colors and window order.
+unsafe fn refresh(hwnd: HWND, ctx: &mut WindowCtx, mut redraw: bool) {
+    let (wanted, hide_in_fullscreen, offset) = ctx
+        .bar
+        .state
+        .lock()
+        .map(|s| (s.visible, s.hide_in_fullscreen, s.bar_offset_x))
+        .unwrap_or((true, true, None));
+    if wanted != ctx.following {
+        ctx.following = wanted;
+        if wanted {
+            SetTimer(hwnd, TIMER_FOLLOW, FOLLOW_MS, None);
+        } else {
+            KillTimer(hwnd, TIMER_FOLLOW);
+        }
+    }
+
+    let mut on_screen = wanted;
+    if wanted && !ctx.dragging {
+        let geom = probe_taskbar_geometry();
+        let (w, h) = bar_size(&geom);
+        let (x, y) = compute_taskbar_bar_position(&geom, w, h, offset);
+        let rect = RectPx { left: x, top: y, right: x + w, bottom: y + h };
+        on_screen = bar_fits(&geom, &rect)
+            && !(hide_in_fullscreen && is_fullscreen_foreground(&geom.monitor));
+
+        let light = taskbar_is_light();
+        let resized = (w, h, geom.dpi_scale) != (ctx.phys_w, ctx.phys_h, ctx.dpi_scale);
+        redraw |= resized || light != ctx.look.light_taskbar;
+        if resized || (x, y) != ctx.pos {
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        ctx.look.light_taskbar = light;
+        ctx.dpi_scale = geom.dpi_scale;
+        ctx.pos = (x, y);
+        (ctx.phys_w, ctx.phys_h) = (w, h);
+    }
+
+    let was_on_screen = ctx.bar.on_screen.swap(on_screen, Ordering::Relaxed);
+    if !on_screen {
+        if was_on_screen {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        return;
+    }
+    if redraw || !was_on_screen {
+        render_layered(hwnd, ctx);
+    }
+    if !was_on_screen {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    // A click on the taskbar brings it in front of the widget.
+    if is_above(find_taskbar(), hwnd) {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+fn save_offset(ctx: &WindowCtx, offset: Option<i32>) {
+    ctx.bar.set_offset(offset);
+    let c = ctx.app.state::<crate::AppController>();
+    if let Ok(mut s) = c.settings.lock() {
+        s.bar_offset_x = offset;
+    }
+    c.persist_settings();
+}
+
+fn hit_test_button(phys_w: i32, dpi_scale: f64, x: i32) -> i32 {
+    let s = dpi_scale as f32;
+    let right = phys_w as f32;
     // Rightmost 3 buttons: Next, Play/Pause, Prev (each ~22px logical)
     let btn_w = 22.0 * s;
     let pad_r = 8.0 * s;
@@ -294,7 +368,7 @@ unsafe extern "system" fn bar_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, GWLP_USERDATA, GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, WM_CREATE,
+        CREATESTRUCTW, GWLP_USERDATA, GetWindowLongPtrW, SetWindowLongPtrW, WM_CREATE,
     };
 
     if msg == WM_CREATE {
@@ -311,30 +385,19 @@ unsafe extern "system" fn bar_wnd_proc(
 
     match msg {
         WM_APP_SYNC => {
-            let visible = ctx.bar.state.lock().map(|s| s.visible).unwrap_or(true);
-            ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if visible {
-                render_layered(hwnd, ctx);
-            }
+            refresh(hwnd, ctx, true);
             0
         }
-        WM_APP_REPOS => {
-            let geom = probe_taskbar_geometry();
-            ctx.dpi_scale = geom.dpi_scale;
-            ctx.phys_w = (BAR_WIDTH_LOGICAL * geom.dpi_scale).round() as i32;
-            ctx.phys_h = (BAR_HEIGHT_LOGICAL * geom.dpi_scale).round() as i32;
-            let offset_x = ctx.bar.state.lock().ok().and_then(|s| s.bar_offset_x);
-            let (x, y) = compute_taskbar_bar_position(&geom, ctx.phys_w, ctx.phys_h, offset_x);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                ctx.phys_w,
-                ctx.phys_h,
-                SWP_NOACTIVATE,
-            );
-            render_layered(hwnd, ctx);
+        WM_APP_OPEN_FLYOUT => {
+            open_flyout(ctx, true);
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_VOLUME {
+                KillTimer(hwnd, TIMER_VOLUME);
+                ctx.look.show_volume = false;
+            }
+            refresh(hwnd, ctx, wparam == TIMER_VOLUME);
             0
         }
         WM_MOUSEMOVE => {
@@ -368,6 +431,7 @@ unsafe extern "system" fn bar_wnd_proc(
                         let centered_y = geom.taskbar.top + (geom.taskbar.height() - ctx.phys_h) / 2;
                         let max_y = (geom.taskbar.bottom - ctx.phys_h).max(geom.taskbar.top);
                         let next_y = centered_y.clamp(geom.taskbar.top, max_y);
+                        ctx.pos = (next_x, next_y);
                         SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -381,38 +445,39 @@ unsafe extern "system" fn bar_wnd_proc(
                 }
                 return 0;
             }
-            let btn = hit_test_button(ctx, x);
-            if !ctx.hovered || ctx.hover_btn != btn {
-                ctx.hovered = true;
-                ctx.hover_btn = btn;
+            let btn = hit_test_button(ctx.phys_w, ctx.dpi_scale, x);
+            if !ctx.look.hovered || ctx.look.hover_btn != btn {
+                ctx.look.hovered = true;
+                ctx.look.hover_btn = btn;
                 render_layered(hwnd, ctx);
             }
             0
         }
         WM_MOUSELEAVE => {
             ctx.tracking_leave = false;
-            ctx.hovered = false;
-            ctx.hover_btn = 0;
+            ctx.look.hovered = false;
+            ctx.look.hover_btn = 0;
             render_layered(hwnd, ctx);
             0
         }
-        WM_LBUTTONDOWN => {
+        // Fast clicks on a button arrive as double-clicks.
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
-            let btn = hit_test_button(ctx, x);
+            let btn = hit_test_button(ctx.phys_w, ctx.dpi_scale, x);
             if btn != 0 {
                 let app_id = ctx.bar.state.lock().ok().and_then(|s| s.active_app_id.clone());
-                match btn {
-                    1 => { crate::smtc::media_previous(app_id.as_deref()); }
-                    2 => { crate::smtc::media_play_pause(app_id.as_deref()); }
-                    3 => { crate::smtc::media_next(app_id.as_deref()); }
-                    _ => {}
-                }
-                let app = ctx.app.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(80));
-                    let c = app.state::<crate::AppController>();
-                    c.emit_snapshot(&app);
+                crate::run_in_background(&ctx.app, move |_| {
+                    match btn {
+                        1 => crate::smtc::media_previous(app_id.as_deref()),
+                        2 => crate::smtc::media_play_pause(app_id.as_deref()),
+                        _ => crate::smtc::media_next(app_id.as_deref()),
+                    };
                 });
+                return 0;
+            }
+            if msg == WM_LBUTTONDBLCLK {
+                save_offset(ctx, None);
+                refresh(hwnd, ctx, false);
                 return 0;
             }
             let mut pt = POINT { x: 0, y: 0 };
@@ -426,49 +491,36 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_LBUTTONUP => {
             if ctx.dragging {
-                ReleaseCapture();
-                let moved = ctx.drag_moved;
+                // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED before it returns.
                 ctx.dragging = false;
-                ctx.drag_moved = false;
-                if moved {
+                ReleaseCapture();
+                if ctx.drag_moved {
                     let geom = probe_taskbar_geometry();
                     let mut wr: RECT = std::mem::zeroed();
                     if GetWindowRect(hwnd, &mut wr) != 0 {
-                        let offset = bar_x_to_offset(&geom, wr.left, ctx.phys_w);
-                        let c = ctx.app.state::<crate::AppController>();
-                        if let Ok(mut s) = c.settings.lock() {
-                            s.bar_offset_x = Some(offset);
-                        }
-                        c.persist_settings();
+                        save_offset(ctx, Some(bar_x_to_offset(&geom, wr.left, ctx.phys_w)));
                     }
                 } else {
-                    crate::toggle_flyout_window(&ctx.app, false);
+                    open_flyout(ctx, false);
                 }
             }
             0
         }
-        WM_LBUTTONDBLCLK => {
+        // Another window took the mouse mid-drag, so no button-up will come.
+        WM_CAPTURECHANGED => {
             ctx.dragging = false;
-            ctx.drag_moved = false;
-            let c = ctx.app.state::<crate::AppController>();
-            if let Ok(mut s) = c.settings.lock() {
-                s.bar_offset_x = None;
-            }
-            c.persist_settings();
-            PostMessageW(hwnd, WM_APP_REPOS, 0, 0);
             0
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as u16) as i16;
-            let step = if delta > 0 { 0.04 } else { -0.04 };
-            let cur = ctx.bar.state.lock().map(|s| s.master_volume).unwrap_or(1.0);
-            let next = (cur + step).clamp(0.0, 1.0);
-            crate::audio::set_master_volume(next);
-            if let Ok(mut s) = ctx.bar.state.lock() {
-                s.master_volume = next;
+            if let Some(volume) = crate::audio::step_master_volume(delta) {
+                if let Ok(mut s) = ctx.bar.state.lock() {
+                    s.master_volume = volume;
+                }
+                ctx.look.show_volume = true;
+                SetTimer(hwnd, TIMER_VOLUME, VOLUME_MS, None);
+                render_layered(hwnd, ctx);
             }
-            ctx.vol_toast_until = Some(Instant::now() + Duration::from_millis(1100));
-            render_layered(hwnd, ctx);
             0
         }
         WM_CLOSE => {
@@ -485,6 +537,28 @@ unsafe extern "system" fn bar_wnd_proc(
     }
 }
 
+/// Creating the flyout takes a moment, so the widget does not wait for it.
+fn open_flyout(ctx: &WindowCtx, force_open: bool) {
+    let app = ctx.app.clone();
+    std::thread::spawn(move || crate::toggle_flyout_window(&app, force_open));
+}
+
+/// One short line: some pages put line breaks or whole paragraphs in the title.
+fn bar_label(title: &str) -> String {
+    title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect()
+}
+
+/// True when the first letter belongs to a right-to-left script.
+fn starts_rtl(text: &str) -> bool {
+    text.chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
 unsafe fn add_round_rect(path: *mut GpPath, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let d = (r * 2.0).min(w).min(h);
     GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
@@ -495,13 +569,36 @@ unsafe fn add_round_rect(path: *mut GpPath, x: f32, y: f32, w: f32, h: f32, r: f
 }
 
 unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
-    let w = ctx.phys_w.max(1);
-    let h = ctx.phys_h.max(1);
-    let s = ctx.dpi_scale as f32;
+    let (w, h) = (ctx.phys_w, ctx.phys_h);
     let state = ctx.bar.state.lock().map(|g| g.clone()).unwrap_or_default();
+    with_canvas(w, h, |hdc, _pixels| {
+        draw_bar(hdc, w, h, ctx.dpi_scale as f32, &state, ctx.look);
 
-    let screen_dc = GetDC(std::ptr::null_mut());
-    let mem_dc = CreateCompatibleDC(screen_dc);
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &sz,
+            hdc,
+            &pt_src,
+            COLORREF::default(),
+            &blend,
+            ULW_ALPHA,
+        );
+    });
+}
+
+/// Runs `paint` with a cleared 32-bit canvas and frees it afterwards.
+unsafe fn with_canvas(w: i32, h: i32, paint: impl FnOnce(HDC, *const u32)) {
+    let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -525,15 +622,20 @@ unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
     };
     let mut bits: *mut c_void = std::ptr::null_mut();
     let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-    if hbmp.is_null() {
-        DeleteDC(mem_dc);
-        ReleaseDC(std::ptr::null_mut(), screen_dc);
-        return;
+    if !hbmp.is_null() {
+        let old_bmp = SelectObject(mem_dc, hbmp);
+        paint(mem_dc, bits as *const u32);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(hbmp);
     }
-    let old_bmp = SelectObject(mem_dc, hbmp);
+    DeleteDC(mem_dc);
+}
 
+unsafe fn draw_bar(hdc: HDC, w: i32, h: i32, s: f32, state: &BarRenderState, look: Look) {
     let mut gfx: *mut GpGraphics = std::ptr::null_mut();
-    if GdipCreateFromHDC(windows::Win32::Graphics::Gdi::HDC(mem_dc as _), &mut gfx).0 == 0 && !gfx.is_null() {
+    if GdipCreateFromHDC(windows::Win32::Graphics::Gdi::HDC(hdc as _), &mut gfx).0 == 0 && !gfx.is_null() {
+        // The hovered capsule is dark on every taskbar; at rest the taskbar itself is the background.
+        let ink = if look.light_taskbar && !look.hovered { 0x001A_1C22 } else { 0x00FF_FFFF };
         GdipSetSmoothingMode(gfx, SmoothingModeAntiAlias);
         GdipSetPixelOffsetMode(gfx, PixelOffsetModeHighQuality);
         GdipSetTextRenderingHint(gfx, TextRenderingHintAntiAliasGridFit);
@@ -542,13 +644,13 @@ unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
         let mut bg_path: *mut GpPath = std::ptr::null_mut();
         GdipCreatePath(windows::Win32::Graphics::GdiPlus::FillModeAlternate, &mut bg_path);
         add_round_rect(bg_path, 0.5 * s, 0.5 * s, w as f32 - 1.0 * s, h as f32 - 1.0 * s, (h as f32 - 1.0 * s) / 2.0);
-        let bg_argb = if ctx.hovered { 0xD20B0E15 } else { 0x02000000 };
+        let bg_argb = if look.hovered { 0xD20B0E15 } else { 0x02000000 };
         let mut bg_brush: *mut GpSolidFill = std::ptr::null_mut();
         GdipCreateSolidFill(bg_argb, &mut bg_brush);
         GdipFillPath(gfx, bg_brush as *mut GpBrush, bg_path);
         GdipDeleteBrush(bg_brush as *mut GpBrush);
 
-        if ctx.hovered {
+        if look.hovered {
             let mut pen = std::ptr::null_mut();
             windows::Win32::Graphics::GdiPlus::GdipCreatePen1(0x28FFFFFF, 1.0 * s, UnitPixel, &mut pen);
             if !pen.is_null() {
@@ -594,11 +696,10 @@ unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
         GdipDeleteBrush(peak_brush as *mut GpBrush);
 
         // Title or transient volume %
-        let show_vol = ctx.vol_toast_until.map(|t| Instant::now() < t).unwrap_or(false);
-        let label = if show_vol {
+        let label = if look.show_volume {
             format!("{}%", (state.master_volume * 100.0).round() as i32)
         } else {
-            state.title.clone()
+            bar_label(&state.title)
         };
         let mut family: *mut GpFontFamily = std::ptr::null_mut();
         let font_name = to_wide_null("Segoe UI");
@@ -608,12 +709,13 @@ unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
             GdipCreateFont(family, 11.5 * s, FontStyleRegular.0, UnitPixel, &mut font);
             let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
             GdipCreateStringFormat(0, 0, &mut fmt);
-            GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap.0);
+            let direction = if starts_rtl(&label) { StringFormatFlagsDirectionRightToLeft.0 } else { 0 };
+            GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap.0 | direction);
             GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
             GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
-            GdipSetStringFormatAlign(fmt, if show_vol { StringAlignmentCenter } else { StringAlignmentNear });
+            GdipSetStringFormatAlign(fmt, if look.show_volume { StringAlignmentCenter } else { StringAlignmentNear });
             let mut txt_brush: *mut GpSolidFill = std::ptr::null_mut();
-            GdipCreateSolidFill(0xE8F4F6FB, &mut txt_brush);
+            GdipCreateSolidFill(0xE800_0000 | ink, &mut txt_brush);
             let text_w = to_wide_null(&label);
             let rect = windows::Win32::Graphics::GdiPlus::RectF {
                 X: 46.0 * s,
@@ -646,16 +748,16 @@ unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
         ];
         for (id, cx) in centers {
             let cy = h as f32 / 2.0;
-            if id == 2 || ctx.hover_btn == id {
+            if id == 2 || look.hover_btn == id {
                 let mut cbrush: *mut GpSolidFill = std::ptr::null_mut();
-                let argb = if ctx.hover_btn == id { 0x30FFFFFF } else { 0x1AFFFFFF };
+                let argb = if look.hover_btn == id { 0x3000_0000 | ink } else { 0x1A00_0000 | ink };
                 GdipCreateSolidFill(argb, &mut cbrush);
                 let r = 9.5 * s;
                 GdipFillEllipse(gfx, cbrush as *mut GpBrush, cx - r, cy - r, r * 2.0, r * 2.0);
                 GdipDeleteBrush(cbrush as *mut GpBrush);
             }
             let mut ib: *mut GpSolidFill = std::ptr::null_mut();
-            GdipCreateSolidFill(if ctx.hovered { 0xFFFFFFFF } else { 0xCCFFFFFF }, &mut ib);
+            GdipCreateSolidFill(if look.hovered { 0xFF00_0000 | ink } else { 0xCC00_0000 | ink }, &mut ib);
             match id {
                 1 => {
                     GdipFillRectangle(gfx, ib as *mut GpBrush, cx - 4.0 * s, cy - 4.0 * s, 1.5 * s, 8.0 * s);
@@ -695,29 +797,207 @@ unsafe fn render_layered(hwnd: HWND, ctx: &WindowCtx) {
 
         GdipDeleteGraphics(gfx);
     }
+}
 
-    let pt_src = POINT { x: 0, y: 0 };
-    let sz = SIZE { cx: w, cy: h };
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    UpdateLayeredWindow(
-        hwnd,
-        screen_dc,
-        std::ptr::null(),
-        &sz,
-        mem_dc,
-        &pt_src,
-        COLORREF::default(),
-        &blend,
-        ULW_ALPHA,
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
 
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(hbmp);
-    DeleteDC(mem_dc);
-    ReleaseDC(std::ptr::null_mut(), screen_dc);
+    struct Picture {
+        w: i32,
+        h: i32,
+        px: Vec<u32>,
+    }
+
+    impl Picture {
+        /// Alpha of the pixel; the taskbar shows through the rest.
+        fn alpha(&self, x: i32, y: i32) -> u32 {
+            self.px[(y * self.w + x) as usize] >> 24
+        }
+
+        /// Color of the strongest pixel in a column range, on a taskbar of this gray.
+        fn ink_on(&self, columns: std::ops::Range<i32>, gray: f64) -> [f64; 3] {
+            let blended = |x: i32, y: i32| {
+                let p = self.px[(y * self.w + x) as usize];
+                let rest = gray * (1.0 - f64::from(p >> 24) / 255.0);
+                [16, 8, 0].map(|shift| f64::from((p >> shift) & 0xFF) + rest)
+            };
+            columns
+                .flat_map(|x| (0..self.h).map(move |y| (x, y)))
+                .map(|(x, y)| blended(x, y))
+                .max_by(|a, b| (a[1] - gray).abs().total_cmp(&(b[1] - gray).abs()))
+                .unwrap()
+        }
+
+        /// First and last column of the title area with visible ink.
+        fn title_span(&self, s: f32) -> (i32, i32) {
+            let area = (44.0 * s) as i32..(self.w - (74.0 * s) as i32);
+            let inked: Vec<i32> = area
+                .filter(|x| (0..self.h).any(|y| self.alpha(*x, y) > 90))
+                .collect();
+            (*inked.first().unwrap_or(&-1), *inked.last().unwrap_or(&-1))
+        }
+    }
+
+    fn luminance(rgb: [f64; 3]) -> f64 {
+        let [r, g, b] = rgb.map(|c| {
+            let c = c / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(a: [f64; 3], gray: f64) -> f64 {
+        let (a, b) = (luminance(a), luminance([gray; 3]));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn start_gdiplus() {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| unsafe {
+            let input = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                ..Default::default()
+            };
+            let mut token = 0;
+            assert_eq!(GdiplusStartup(&mut token, &input, std::ptr::null_mut()).0, 0);
+        });
+    }
+
+    fn draw(title: &str, look: Look, s: f32) -> Picture {
+        let state = BarRenderState {
+            title: title.to_string(),
+            ..Default::default()
+        };
+        draw_state(&state, look, s)
+    }
+
+    fn draw_state(state: &BarRenderState, look: Look, s: f32) -> Picture {
+        start_gdiplus();
+        let (w, h) = ((248.0 * s).round() as i32, (34.0 * s).round() as i32);
+        let mut px = Vec::new();
+        unsafe {
+            with_canvas(w, h, |hdc, pixels| {
+                draw_bar(hdc, w, h, s, state, look);
+                px = std::slice::from_raw_parts(pixels, (w * h) as usize).to_vec();
+            });
+        }
+        Picture { w, h, px }
+    }
+
+    #[test]
+    fn title_and_buttons_are_readable_on_dark_and_light_taskbars() {
+        for (light_taskbar, gray) in [(false, 32.0), (true, 238.0)] {
+            let look = Look { light_taskbar, ..Default::default() };
+            let pic = draw("Some long enough title", look, 1.0);
+            let title = contrast(pic.ink_on(46..170, gray), gray);
+            let buttons = contrast(pic.ink_on(175..240, gray), gray);
+            assert!(title > 4.5, "title {title:.1} on {gray}");
+            assert!(buttons > 4.5, "buttons {buttons:.1} on {gray}");
+        }
+    }
+
+    #[test]
+    fn hovering_draws_a_solid_dark_capsule() {
+        let rest = draw("", Look::default(), 1.0);
+        let hovered = draw("", Look { hovered: true, light_taskbar: true, ..Default::default() }, 1.0);
+        assert!(rest.alpha(120, 17) < 8);
+        assert!(hovered.alpha(120, 17) > 200);
+        // Transparent pixels would let clicks fall through to the taskbar.
+        assert!(rest.alpha(120, 17) > 0);
+    }
+
+    #[test]
+    fn right_to_left_titles_start_on_the_right() {
+        for s in [1.0, 1.5, 3.0] {
+            let en = draw("Song", Look::default(), s).title_span(s);
+            let ar = draw("أغنية", Look::default(), s).title_span(s);
+            let middle = (110.0 * s) as i32;
+            assert!(en.0 >= 0 && en.1 < middle, "{en:?} at {s}");
+            assert!(ar.0 > middle, "{ar:?} at {s}");
+        }
+    }
+
+    #[test]
+    fn long_titles_stay_clear_of_the_buttons() {
+        for title in ["W".repeat(5000), "م".repeat(5000), "🎵".repeat(300), "a\nb\r\nc".repeat(50)] {
+            let (_, last) = draw(&bar_label(&title), Look::default(), 1.0).title_span(1.0);
+            assert!(last <= 172, "{last}");
+        }
+    }
+
+    #[test]
+    fn play_and_pause_look_different() {
+        let playing = BarRenderState { is_playing: true, ..Default::default() };
+        let paused = BarRenderState::default();
+        let look = Look::default();
+        assert_ne!(draw_state(&playing, look, 1.0).px, draw_state(&paused, look, 1.0).px);
+    }
+
+    #[test]
+    fn volume_replaces_the_title_for_a_moment() {
+        let state = BarRenderState { master_volume: 0.37, ..Default::default() };
+        let other = BarRenderState { title: "x".into(), ..state.clone() };
+        let toast = Look { show_volume: true, ..Default::default() };
+        assert_eq!(draw_state(&state, toast, 1.0).px, draw_state(&other, toast, 1.0).px);
+        assert_ne!(draw_state(&state, Look::default(), 1.0).px, draw_state(&state, toast, 1.0).px);
+    }
+
+    #[test]
+    fn painting_leaks_no_gdi_objects() {
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let look = Look { hovered: true, hover_btn: 2, ..Default::default() };
+        draw("warm up", look, 1.0);
+        let before = count();
+        for _ in 0..500 {
+            draw("أغنية Song", look, 1.0);
+        }
+        // Other tests paint at the same time, each with two objects.
+        assert!(count() <= before + 40, "{before} -> {}", count());
+    }
+
+    #[test]
+    fn buttons_are_clickable_where_they_are_drawn() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let w = (248.0 * scale) as i32;
+            let hit = |from_right: f64| hit_test_button(w, scale, w - (from_right * scale) as i32);
+            assert_eq!([hit(63.0), hit(41.0), hit(19.0)], [1, 2, 3], "at {scale}");
+            assert_eq!([hit(100.0), hit(240.0), hit(2.0)], [0, 0, 0], "at {scale}");
+        }
+    }
+
+    #[test]
+    fn titles_become_one_short_line() {
+        assert_eq!(bar_label("a\nb\tc"), "a b c");
+        assert_eq!(bar_label(&"ص".repeat(9000)).chars().count(), 120);
+    }
+
+    #[test]
+    fn text_direction_follows_the_first_letter() {
+        assert!(starts_rtl("أغنية - Song"));
+        assert!(starts_rtl("(2024) שיר"));
+        assert!(!starts_rtl("Song - أغنية"));
+        assert!(!starts_rtl("123 %"));
+        assert!(!starts_rtl(""));
+    }
+
+    #[test]
+    fn accent_colors_parse_or_fall_back_to_gold() {
+        assert_eq!(parse_hex_argb("#1DB954"), 0xFF1D_B954);
+        for bad in ["", "#12", "zzzzzz", "#1DB95", "ذهبي"] {
+            assert_eq!(parse_hex_argb(bad), 0xFFE6_B95E, "{bad}");
+        }
+    }
+
+    #[test]
+    fn widget_is_told_only_about_real_changes() {
+        let bar = NativeBarHandle::new(BarRenderState::default());
+        let next = BarRenderState { title: "New".into(), ..Default::default() };
+        bar.update_state(next.clone());
+        assert_eq!(*bar.state.lock().unwrap(), next);
+        bar.set_offset(Some(12));
+        assert_eq!(bar.state.lock().unwrap().bar_offset_x, Some(12));
+        assert!(!bar.on_screen());
+    }
 }

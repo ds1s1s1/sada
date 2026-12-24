@@ -3,16 +3,15 @@ import type { Language, ThemeId } from "./types";
 export interface Copy {
   appName: string;
   tagline: string;
-  ready: string;
   tabMedia: string;
   tabMixer: string;
   tabSettings: string;
   noActiveMedia: string;
   noActiveMediaHint: string;
-  sources: string;
   autoSource: string;
   masterOutput: string;
   outputDevice: string;
+  seek: string;
   appMixer: string;
   noAudioApps: string;
   muted: string;
@@ -22,8 +21,6 @@ export interface Copy {
   pause: string;
   previous: string;
   next: string;
-  settingsTitle: string;
-  languageLabel: string;
   themeLabel: string;
   themes: Record<ThemeId, string>;
   taskbarWidgetLabel: string;
@@ -33,22 +30,22 @@ export interface Copy {
   hotkeyPlayPause: string;
   hotkeyMute: string;
   pressShortcut: string;
+  hotkeyTaken: string;
   closeLabel: string;
 }
 
 const EN: Copy = {
   appName: "Sada",
   tagline: "Taskbar Audio & Media Hub",
-  ready: "Sada · Ready",
   tabMedia: "Playback",
   tabMixer: "Mixer",
   tabSettings: "Settings",
   noActiveMedia: "No active media session",
   noActiveMediaHint: "Start playback in any browser, player, or app to control it here.",
-  sources: "Sources",
   autoSource: "Auto",
   masterOutput: "Master Volume",
   outputDevice: "Output Device",
+  seek: "Playback position",
   appMixer: "Per-App Volume",
   noAudioApps: "No active audio streams",
   muted: "Muted",
@@ -58,8 +55,6 @@ const EN: Copy = {
   pause: "Pause",
   previous: "Previous",
   next: "Next",
-  settingsTitle: "Preferences",
-  languageLabel: "Language",
   themeLabel: "Accent Theme",
   themes: {
     obsidian: "Obsidian Gold",
@@ -73,22 +68,22 @@ const EN: Copy = {
   hotkeyPlayPause: "Play / Pause Hotkey",
   hotkeyMute: "Master Mute Hotkey",
   pressShortcut: "Press keys...",
+  hotkeyTaken: "This shortcut is already in use. Pick another one.",
   closeLabel: "Close",
 };
 
 const AR: Copy = {
   appName: "صدى",
   tagline: "محور التحكم بالصوتيات والوسائط",
-  ready: "صدى · جاهز",
   tabMedia: "التشغيل",
   tabMixer: "المازج",
   tabSettings: "الإعدادات",
-  noActiveMedia: "لا توجد جلسة وسائط نشطة",
+  noActiveMedia: "لا يوجد شيء قيد التشغيل",
   noActiveMediaHint: "شغّل أي مقطع في المتصفح أو المشغّل للتحكم به مباشرة من هنا.",
-  sources: "المصادر",
   autoSource: "تلقائي",
   masterOutput: "الصوت الرئيسي",
   outputDevice: "جهاز الإخراج",
+  seek: "موضع التشغيل",
   appMixer: "مستوى صوت التطبيقات",
   noAudioApps: "لا توجد تطبيقات صوتية نشطة",
   muted: "مكتوم",
@@ -98,21 +93,20 @@ const AR: Copy = {
   pause: "إيقاف مؤقت",
   previous: "السابق",
   next: "التالي",
-  settingsTitle: "التفضيلات",
-  languageLabel: "اللغة",
   themeLabel: "المظهر",
   themes: {
-    obsidian: "أوبسيديان ذهبي",
+    obsidian: "ذهبي",
     slate: "أزرق قطبي",
     emerald: "زمردي",
   },
-  taskbarWidgetLabel: "إظهار شريط المهام المصغر",
-  resetWidgetPos: "إعادة ضبط الموقع",
-  hideFullscreenLabel: "إخفاء في وضع ملء الشاشة",
-  launchStartupLabel: "تشغيل مع بدء النظام",
+  taskbarWidgetLabel: "إظهار الأداة على شريط المهام",
+  resetWidgetPos: "إعادة الأداة إلى موضعها الأصلي",
+  hideFullscreenLabel: "إخفاء الأداة عند ملء الشاشة",
+  launchStartupLabel: "التشغيل عند بدء ويندوز",
   hotkeyPlayPause: "اختصار التشغيل / الإيقاف",
   hotkeyMute: "اختصار كتم الصوت",
   pressShortcut: "اضغط المفاتيح...",
+  hotkeyTaken: "هذا الاختصار مستخدم بالفعل. اختر اختصارًا آخر.",
   closeLabel: "إغلاق",
 };
 

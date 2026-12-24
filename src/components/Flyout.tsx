@@ -1,28 +1,16 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { version } from "../../package.json";
+import { formatMs, shortcutFromKeys } from "../format";
 import { getCopy } from "../i18n";
-import type { Language, ThemeId, UiSnapshot } from "../types";
+import type { AppSettings, Language, ThemeId, UiSnapshot } from "../types";
 import { SadaLogo } from "./SadaLogo";
+import { Slider } from "./Slider";
 
 type TabId = "media" | "mixer" | "settings";
 
-function formatMs(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
-
-function codeToShortcutPart(code: string): string | null {
-  if (code.startsWith("Key")) return code.slice(3);
-  if (code.startsWith("Digit")) return code.slice(5);
-  if (code === "Space") return "Space";
-  if (/^F\d{1,2}$/.test(code)) return code;
-  if (code === "ArrowUp") return "Up";
-  if (code === "ArrowDown") return "Down";
-  if (code === "ArrowLeft") return "Left";
-  if (code === "ArrowRight") return "Right";
-  return null;
+function updateSettings(patch: Partial<AppSettings>) {
+  void invoke("update_settings_cmd", { patch });
 }
 
 export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
@@ -32,6 +20,11 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
   const [tab, setTab] = useState<TabId>("media");
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [recordingKey, setRecordingKey] = useState<"play_pause" | "mute" | null>(null);
+  const [seekDraft, setSeekDraft] = useState<number | null>(null);
+
+  useEffect(() => {
+    document.documentElement.lang = settings.language;
+  }, [settings.language]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -42,19 +35,12 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
           setRecordingKey(null);
           return;
         }
-        const keyPart = codeToShortcutPart(e.code);
-        if (!keyPart) return;
-        const parts: string[] = [];
-        if (e.ctrlKey) parts.push("Ctrl");
-        if (e.altKey) parts.push("Alt");
-        if (e.shiftKey) parts.push("Shift");
-        if (parts.length === 0) return;
-        parts.push(keyPart);
-        const combo = parts.join("+");
+        const combo = shortcutFromKeys(e);
+        if (!combo) return;
         if (recordingKey === "play_pause") {
-          void invoke("update_settings_cmd", { hotkeyPlayPause: combo });
+          updateSettings({ hotkey_play_pause: combo });
         } else {
-          void invoke("update_settings_cmd", { hotkeyMute: combo });
+          updateSettings({ hotkey_mute: combo });
         }
         setRecordingKey(null);
         return;
@@ -75,14 +61,14 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
 
   const toggleLanguage = () => {
     const next: Language = settings.language === "ar" ? "en" : "ar";
-    void invoke("update_settings_cmd", { language: next });
+    updateSettings({ language: next });
   };
 
   return (
     <div
       dir={isRtl ? "rtl" : "ltr"}
       data-theme={settings.theme}
-      className="sada-flyout-shell flex h-[584px] w-[384px] flex-col overflow-hidden rounded-2xl border border-white/10 text-[#F4F6FB]"
+      className="sada-flyout-shell flex h-full w-full flex-col overflow-hidden rounded-2xl border border-white/10 text-[#F4F6FB]"
     >
       {/* Header */}
       <header className="flex items-center justify-between border-b border-white/8 px-4 py-3">
@@ -92,7 +78,7 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
             <div className="flex items-center gap-1.5">
               <h1 className="text-[14px] font-bold tracking-tight text-white">{copy.appName}</h1>
               <span className="rounded-full bg-[var(--sada-accent-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--sada-accent)]">
-                1.0
+                {version}
               </span>
             </div>
             <p className="text-[10.5px] text-white/50">{copy.tagline}</p>
@@ -171,11 +157,11 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                 >
                   {copy.autoSource}
                 </button>
-                {sessions.map((s) => {
+                {sessions.map((s, i) => {
                   const selected = activeSession?.app_id === s.app_id;
                   return (
                     <button
-                      key={s.app_id}
+                      key={`${s.app_id}-${i}`}
                       type="button"
                       onClick={() => void invoke("select_media_session", { appId: s.app_id })}
                       className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
@@ -200,17 +186,7 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
               <section className="rounded-2xl border border-white/10 bg-[#0E1118] p-3.5">
                 <div className="flex items-center gap-3.5">
                   <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#151924]">
-                    {activeSession.thumbnail ? (
-                      <img
-                        src={activeSession.thumbnail}
-                        alt={activeSession.title || activeSession.app_name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center">
-                        <SadaLogo size={34} />
-                      </div>
-                    )}
+                    <Artwork id={activeSession.artwork_id} />
                   </div>
 
                   <div className="min-w-0 flex-1">
@@ -218,15 +194,21 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                       className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style={{
                         backgroundColor: `${activeSession.accent_hex}22`,
-                        color: activeSession.accent_hex,
+                        color: `color-mix(in srgb, ${activeSession.accent_hex} 55%, white)`,
                       }}
                     >
                       {activeSession.app_name}
                     </span>
-                    <h2 className="mt-1 truncate text-[14px] font-bold text-white">
+                    <h2
+                      dir="auto"
+                      className={`mt-1 truncate text-[14px] font-bold text-white ${isRtl ? "text-right" : "text-left"}`}
+                    >
                       {activeSession.title || activeSession.app_name}
                     </h2>
-                    <p className="truncate text-[11.5px] text-white/55">
+                    <p
+                      dir="auto"
+                      className={`truncate text-[11.5px] text-white/55 ${isRtl ? "text-right" : "text-left"}`}
+                    >
                       {activeSession.subtitle || activeSession.album || copy.tagline}
                     </p>
                   </div>
@@ -234,42 +216,45 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
 
                 {/* Scrubbable Timeline */}
                 {activeSession.duration_ms > 0 && (
-                  <div className="mt-3.5">
-                    <input
-                      type="range"
-                      aria-label={copy.tabMedia}
-                      min={0}
-                      max={activeSession.duration_ms}
+                  <div dir="ltr" className="mt-3.5">
+                    <Slider
+                      label={copy.seek}
                       value={Math.min(activeSession.position_ms, activeSession.duration_ms)}
+                      max={activeSession.duration_ms}
+                      step={1000}
                       disabled={!activeSession.can_seek}
-                      onChange={(e) => {
-                        void invoke("media_action", {
+                      valueText={formatMs(seekDraft ?? activeSession.position_ms)}
+                      className="w-full"
+                      sendOnRelease
+                      onDraft={setSeekDraft}
+                      onSend={(positionMs) =>
+                        invoke("media_action", {
                           action: "seek",
                           appId: activeSession.app_id,
-                          positionMs: Number(e.target.value),
-                        });
-                      }}
-                      className="sada-slider w-full"
+                          positionMs,
+                        })
+                      }
                     />
-                    <div className="tabular-nums mt-1 flex justify-between text-[10.5px] text-white/45">
-                      <span>{formatMs(activeSession.position_ms)}</span>
+                    <div className="tabular-nums mt-1 flex justify-between text-[10.5px] text-white/60">
+                      <span>{formatMs(seekDraft ?? activeSession.position_ms)}</span>
                       <span>{formatMs(activeSession.duration_ms)}</span>
                     </div>
                   </div>
                 )}
 
                 {/* Transport Controls */}
-                <div className="mt-3 flex items-center justify-center gap-4">
+                <div dir="ltr" className="mt-3 flex items-center justify-center gap-4">
                   <button
                     type="button"
                     aria-label={copy.previous}
+                    disabled={!activeSession.can_previous}
                     onClick={() =>
                       void invoke("media_action", {
                         action: "previous",
                         appId: activeSession.app_id,
                       })
                     }
-                    className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/80 transition-colors hover:bg-white/12 hover:text-white"
+                    className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/80 transition-colors hover:bg-white/12 hover:text-white disabled:pointer-events-none disabled:opacity-35"
                   >
                     <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
                       <path d="M3 3h1.8v10H3V3zm3.2 5l6.8-4.5v9L6.2 8z" />
@@ -279,13 +264,14 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                   <button
                     type="button"
                     aria-label={activeSession.is_playing ? copy.pause : copy.play}
+                    disabled={!activeSession.can_play_pause}
                     onClick={() =>
                       void invoke("media_action", {
                         action: "play_pause",
                         appId: activeSession.app_id,
                       })
                     }
-                    className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--sada-accent)] text-[#07080C] shadow-sm transition-transform duration-150 hover:scale-105 active:scale-95"
+                    className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--sada-accent)] text-[#07080C] shadow-sm transition-transform duration-150 hover:scale-105 active:scale-95 disabled:pointer-events-none disabled:opacity-35"
                   >
                     {activeSession.is_playing ? (
                       <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
@@ -301,13 +287,14 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                   <button
                     type="button"
                     aria-label={copy.next}
+                    disabled={!activeSession.can_next}
                     onClick={() =>
                       void invoke("media_action", {
                         action: "next",
                         appId: activeSession.app_id,
                       })
                     }
-                    className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/80 transition-colors hover:bg-white/12 hover:text-white"
+                    className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/80 transition-colors hover:bg-white/12 hover:text-white disabled:pointer-events-none disabled:opacity-35"
                   >
                     <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
                       <path d="M11.2 3H13v10h-1.8V3zM3 3.5L9.8 8 3 12.5v-9z" />
@@ -319,7 +306,7 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
               <section className="flex flex-col items-center justify-center rounded-2xl border border-white/8 bg-[#0E1118] px-5 py-8 text-center">
                 <SadaLogo size={40} />
                 <p className="mt-3 text-[13px] font-semibold text-white/85">{copy.noActiveMedia}</p>
-                <p className="mt-1 text-[11.5px] leading-relaxed text-white/45">
+                <p className="mt-1 text-[11.5px] leading-relaxed text-white/60">
                   {copy.noActiveMediaHint}
                 </p>
               </section>
@@ -352,16 +339,14 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                     )}
                   </svg>
                 </button>
-                <input
-                  type="range"
-                  aria-label={copy.masterOutput}
-                  min={0}
-                  max={100}
+                <Slider
+                  label={copy.masterOutput}
                   value={masterPct}
-                  onChange={(e) =>
-                    void invoke("set_master_volume_cmd", { volume: Number(e.target.value) / 100 })
-                  }
-                  className="sada-slider flex-1"
+                  max={100}
+                  disabled={!defaultDevice}
+                  valueText={`${masterPct}%`}
+                  className="min-w-0 flex-1"
+                  onSend={(v) => invoke("set_master_volume_cmd", { volume: v / 100 })}
                 />
               </div>
 
@@ -370,10 +355,12 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                 <div className="relative mt-3">
                   <button
                     type="button"
+                    aria-label={`${copy.outputDevice}: ${defaultDevice?.name ?? ""}`}
+                    aria-expanded={deviceMenuOpen}
                     onClick={() => setDeviceMenuOpen((v) => !v)}
                     className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-[#151924] px-3 py-2 text-[11.5px] text-white/85 transition-colors hover:border-white/20"
                   >
-                    <span className="truncate">{defaultDevice?.name ?? copy.outputDevice}</span>
+                    <span className="truncate">{defaultDevice?.name}</span>
                     <svg
                       width="12"
                       height="12"
@@ -392,6 +379,7 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                         <button
                           key={dev.id}
                           type="button"
+                          aria-pressed={dev.is_default}
                           onClick={() => {
                             setDeviceMenuOpen(false);
                             void invoke("set_output_device_cmd", { deviceId: dev.id });
@@ -418,7 +406,7 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
           <div className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between px-1">
               <h2 className="text-[12px] font-semibold text-white/75">{copy.appMixer}</h2>
-              <span className="tabular-nums text-[11px] text-white/45">
+              <span className="tabular-nums text-[11px] text-white/60">
                 {audio.app_sessions.length}
               </span>
             </div>
@@ -470,19 +458,13 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                           )}
                         </svg>
                       </button>
-                      <input
-                        type="range"
-                        aria-label={app.name}
-                        min={0}
-                        max={100}
+                      <Slider
+                        label={app.name}
                         value={pct}
-                        onChange={(e) =>
-                          void invoke("set_app_volume_cmd", {
-                            pid: app.pid,
-                            volume: Number(e.target.value) / 100,
-                          })
-                        }
-                        className="sada-slider flex-1"
+                        max={100}
+                        valueText={`${pct}%`}
+                        className="min-w-0 flex-1"
+                        onSend={(v) => invoke("set_app_volume_cmd", { pid: app.pid, volume: v / 100 })}
                       />
                     </div>
                   </div>
@@ -502,7 +484,8 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
                   <button
                     key={t}
                     type="button"
-                    onClick={() => void invoke("update_settings_cmd", { theme: t })}
+                    aria-pressed={settings.theme === t}
+                    onClick={() => updateSettings({ theme: t })}
                     className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors ${
                       settings.theme === t
                         ? "border-[var(--sada-accent)] bg-[var(--sada-accent-soft)] text-[var(--sada-accent)]"
@@ -520,42 +503,34 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
               <ToggleRow
                 label={copy.taskbarWidgetLabel}
                 checked={settings.show_taskbar_bar}
-                onChange={(v) => void invoke("update_settings_cmd", { showTaskbarBar: v })}
+                onChange={(v) => updateSettings({ show_taskbar_bar: v })}
               />
               <ToggleRow
                 label={copy.hideFullscreenLabel}
                 checked={settings.hide_in_fullscreen}
-                onChange={(v) => void invoke("update_settings_cmd", { hideInFullscreen: v })}
+                onChange={(v) => updateSettings({ hide_in_fullscreen: v })}
               />
               <ToggleRow
                 label={copy.launchStartupLabel}
                 checked={settings.launch_on_startup}
-                onChange={(v) => void invoke("update_settings_cmd", { launchOnStartup: v })}
+                onChange={(v) => updateSettings({ launch_on_startup: v })}
               />
             </section>
 
             {/* Hotkeys */}
             <section className="flex flex-col gap-2 rounded-xl border border-white/8 bg-[#0E1118] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-white/75">{copy.hotkeyPlayPause}</span>
-                <button
-                  type="button"
-                  onClick={() => setRecordingKey("play_pause")}
-                  className="tabular-nums rounded-lg border border-white/12 bg-[#151924] px-2.5 py-1 text-[11px] font-semibold text-[var(--sada-accent)]"
-                >
-                  {recordingKey === "play_pause" ? copy.pressShortcut : settings.hotkey_play_pause}
-                </button>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-white/75">{copy.hotkeyMute}</span>
-                <button
-                  type="button"
-                  onClick={() => setRecordingKey("mute")}
-                  className="tabular-nums rounded-lg border border-white/12 bg-[#151924] px-2.5 py-1 text-[11px] font-semibold text-[var(--sada-accent)]"
-                >
-                  {recordingKey === "mute" ? copy.pressShortcut : settings.hotkey_mute}
-                </button>
-              </div>
+              <HotkeyRow
+                label={copy.hotkeyPlayPause}
+                value={recordingKey === "play_pause" ? copy.pressShortcut : settings.hotkey_play_pause || "—"}
+                error={snapshot.hotkey_errors.play_pause ? copy.hotkeyTaken : null}
+                onRecord={() => setRecordingKey("play_pause")}
+              />
+              <HotkeyRow
+                label={copy.hotkeyMute}
+                value={recordingKey === "mute" ? copy.pressShortcut : settings.hotkey_mute || "—"}
+                error={snapshot.hotkey_errors.mute ? copy.hotkeyTaken : null}
+                onRecord={() => setRecordingKey("mute")}
+              />
             </section>
 
             <button
@@ -568,6 +543,73 @@ export function Flyout({ snapshot }: { snapshot: UiSnapshot }) {
           </div>
         )}
       </main>
+    </div>
+  );
+}
+
+/** Artwork can be megabytes, so it is fetched once per picture instead of with every snapshot. */
+function Artwork({ id }: { id: number | null }) {
+  const [art, setArt] = useState<{ id: number; src: string | null } | null>(null);
+
+  useEffect(() => {
+    if (id === null) return;
+    let live = true;
+    invoke<string | null>("get_artwork", { id }).then(
+      (src) => live && setArt({ id, src }),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [id]);
+
+  const src = art && art.id === id ? art.src : null;
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt=""
+        onError={() => setArt({ id: art!.id, src: null })}
+        className="h-full w-full object-cover"
+      />
+    );
+  }
+  return (
+    <div className="flex h-full w-full items-center justify-center">
+      <SadaLogo size={34} />
+    </div>
+  );
+}
+
+function HotkeyRow({
+  label,
+  value,
+  error,
+  onRecord,
+}: {
+  label: string;
+  value: string;
+  error: string | null;
+  onRecord: () => void;
+}) {
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11.5px] text-white/75">{label}</span>
+        <button
+          type="button"
+          aria-label={`${label}: ${value}`}
+          onClick={onRecord}
+          className="tabular-nums rounded-lg border border-white/12 bg-[#151924] px-2.5 py-1 text-[11px] font-semibold text-[var(--sada-accent)]"
+        >
+          <bdi>{value}</bdi>
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="mt-1 text-[10.5px] text-rose-300">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

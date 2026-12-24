@@ -64,8 +64,17 @@ input[type="range"].sada-slider {
   height: 5px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.12);
-  outline: none;
   cursor: pointer;
+}
+
+input[type="range"].sada-slider:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sada-accent);
+  outline-offset: 2px;
 }
 
 input[type="range"].sada-slider::-webkit-slider-thumb {
@@ -82,28 +91,6 @@ input[type="range"].sada-slider::-webkit-slider-thumb {
 
 input[type="range"].sada-slider:hover::-webkit-slider-thumb {
   transform: scale(1.18);
-}
-
-/* Marquee for long media titles in taskbar widget */
-@keyframes sada-marquee {
-  0%, 15% {
-    transform: translateX(0%);
-  }
-  85%, 100% {
-    transform: translateX(-35%);
-  }
-}
-
-.sada-marquee-active {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.group:hover .sada-marquee-active {
-  display: inline-block;
-  text-overflow: clip;
-  animation: sada-marquee 9s linear infinite alternate;
 }
 
 /* Thin dark scrollbar inside mixer list */

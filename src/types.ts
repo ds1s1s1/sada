@@ -28,7 +28,7 @@ export interface MediaSessionInfo {
   can_seek: boolean;
   position_ms: number;
   duration_ms: number;
-  thumbnail: string | null;
+  artwork_id: number | null;
 }
 
 export interface AudioDeviceInfo {
@@ -58,5 +58,5 @@ export interface UiSnapshot {
   sessions: MediaSessionInfo[];
   active_app_id: string | null;
   audio: AudioSnapshot;
-  is_rtl_taskbar: boolean;
+  hotkey_errors: { play_pause: boolean; mute: boolean };
 }

@@ -100,8 +100,10 @@ test("buttons the player does not support are disabled", () => {
 test("Arabic mirrors the page but not the player controls", () => {
   const html = render(snapshot({}, { language: "ar" }));
   assert.match(html, /^<div dir="rtl"/);
-  const around = html.slice(0, html.indexOf(tag(html, "السابق")));
-  assert.equal(around.slice(around.lastIndexOf('dir="')).slice(0, 9), 'dir="ltr"');
+  for (const label of ["السابق", "موضع التشغيل"]) {
+    const before = html.slice(0, html.indexOf(tag(html, label)));
+    assert.match(before.slice(before.lastIndexOf("<div")), /^<div dir="ltr"/, label);
+  }
 });
 
 test("without media there is a hint and no transport buttons", () => {

@@ -544,12 +544,15 @@ fn open_flyout(ctx: &WindowCtx, force_open: bool) {
 }
 
 /// One short line: some pages put line breaks or whole paragraphs in the title.
+/// Emoji are left out because GDI+ draws them as empty boxes.
 fn bar_label(title: &str) -> String {
-    title
+    let line: String = title
         .chars()
+        .filter(|c| !matches!(c, '\u{1F000}'..='\u{1FAFF}' | '\u{FE0F}'))
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(120)
-        .collect()
+        .collect();
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// True when the first letter belongs to a right-to-left script.
@@ -970,6 +973,7 @@ mod tests {
     #[test]
     fn titles_become_one_short_line() {
         assert_eq!(bar_label("a\nb\tc"), "a b c");
+        assert_eq!(bar_label("Été 🎵 灯り 🔥"), "Été 灯り");
         assert_eq!(bar_label(&"ص".repeat(9000)).chars().count(), 120);
     }
 

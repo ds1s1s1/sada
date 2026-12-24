@@ -13,7 +13,8 @@
   <a href="#المميزات">المميزات</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#security">Security</a>
+  <a href="#security">Security</a> ·
+  <a href="#credits">Credits</a>
 </p>
 
 <p>
@@ -31,9 +32,9 @@
 
 **Sada (`صدى`)** is a lightweight, native Windows audio and media control hub that lives cleanly inside your Windows Taskbar. It works universally across **all** audio and media sources — browsers (YouTube, Chrome, Edge, Firefox, Zen), podcasts, lectures, voice calls, games, and desktop players.
 
-- **Inline Clear Glass Taskbar Widget**: Transparent resting appearance that blends into the Windows 11 taskbar, expanding on hover into a feather-light glass capsule with Play/Pause, Previous/Next, active media title marquee, live 4-bar WASAPI audio level meter, and mouse-wheel master volume control.
-- **RTL & LTR Taskbar + Per-Monitor DPI Aware**: Automatically detects `Shell_TrayWnd` and `TrayNotifyWnd` in true physical pixels (`PerMonitorV2`) for both Arabic RTL and English LTR Windows layouts. Drag horizontally anywhere along the taskbar (position saved automatically) or double-click to reset.
-- **Universal Media Flyout (All SMTC Sessions)**: Opaque `#07080C` dark shell with native Windows 11 rounded corners (`DWMWCP_ROUND`), instant 0ms dismiss, artwork thumbnail, scrubbable timeline, and quick source switcher pills when multiple apps are playing.
+- **Inline Clear Glass Taskbar Widget**: Transparent resting appearance that blends into the Windows taskbar, turning on hover into a dark glass capsule with Play/Pause, Previous/Next, the active media title, live 4-bar WASAPI audio level meter, and mouse-wheel master volume control. Readable on dark and light taskbars.
+- **RTL & LTR Taskbar + Per-Monitor DPI Aware**: Automatically detects `Shell_TrayWnd` and `TrayNotifyWnd` in true physical pixels (`PerMonitorV2`) for both Arabic RTL and English LTR Windows layouts. Drag horizontally anywhere along the taskbar (position saved automatically) or double-click to reset. The widget needs a horizontal taskbar; on a vertical one, use the tray icon and the hotkeys.
+- **Universal Media Flyout (All SMTC Sessions)**: Opaque `#07080C` dark shell with native Windows 11 rounded corners (`DWMWCP_ROUND`), closes as soon as you click outside it, artwork thumbnail, scrubbable timeline, and quick source switcher pills when multiple apps are playing.
 - **WASAPI Per-App Volume Mixer**: Adjust volume or mute any active Windows audio application individually (browsers, Discord, games, desktop players, System Sounds).
 - **1-Click Audio Output Switcher**: Switch default playback endpoints (Headphones, Speakers, HDMI monitors) directly from the flyout.
 - **Bilingual & Themeable**: Full Arabic (RTL) and English (LTR) interface with offline bundled `IBM Plex Sans Arabic` and `Plus Jakarta Sans`, `tabular-nums` alignment, 3 accent themes (Obsidian Gold, Arctic Slate, Emerald Studio), global media/mute hotkeys, and Launch on Startup.
@@ -45,9 +46,9 @@
 **صدى (`Sada`)** هو محور تحكم خفيف وسريع بالصوتيات والوسائط يندمج مباشرة داخل شريط مهام ويندوز، ويعمل مع **جميع** مصادر الصوت والتشغيل: المتصفحات (يوتيوب، كروم، إيدج، فايرفوكس)، البودكاست، المحاضرات، المكالمات، الألعاب، ومشغّلات الوسائط.
 
 - **وحدة شريط مهام شفافة (Clear Glass)**: مظهر هادئ يندمج مع شريط المهام مع تحكم مباشر بالتشغيل/الإيقاف، السابق/التالي، مؤشر نبض صوتي حي، والتحكم بمستوى الصوت عبر عجلة الفأرة.
-- **دعم كامل للغة العربية (RTL) والإنجليزية (LTR)**: اكتشاف تلقائي لجهة شريط المهام بدقة البكسل الفيزيائي (`PerMonitorV2`) مع إمكانية السحب الأفقي والنقر المزدوج لإعادة الضبط.
+- **دعم كامل للغة العربية (RTL) والإنجليزية (LTR)**: اكتشاف تلقائي لجهة شريط المهام بدقة البكسل الفيزيائي (`PerMonitorV2`) مع إمكانية السحب الأفقي والنقر المزدوج لإعادة الضبط. تحتاج الأداة إلى شريط مهام أفقي.
 - **نافذة تحكم شاملة (Flyout)**: استعراض جميع جلسات الوسائط النشطة (SMTC)، شريط تمرير تفاعلي، مازج صوت لكل تطبيق على حدة (WASAPI)، ومبدّل أجهزة الإخراج بنقرة واحدة.
-- **مثبّت مظلم مخصص (`Sada-Setup.exe`)**: مثبّت ذاتي الاستخراج (SFX) سريع بدون NSIS مع ترقية فورية وأداة إزالة نظيفة.
+- **مثبّت مظلم مخصص (`Sada-Setup.exe`)**: مثبّت ذاتي الاستخراج (SFX) سريع بدون NSIS، يحافظ على إعداداتك عند الترقية، ومعه أداة إزالة.
 
 ---
 
@@ -61,20 +62,20 @@
    ```
 3. Run **`Sada-Setup.exe`** (supports fresh install and Express Upgrade into `%LOCALAPPDATA%\Programs\Sada`).
 
+Removing Sada from Windows Settings deletes the app, its shortcuts and its cache. Your settings stay in `%APPDATA%\Sada`; delete that folder too if you do not plan to come back.
+
 ### Building from Source
 
 ```powershell
-# Prerequisites: Node.js 20+, Rust (MSVC), WebView2
-npm install
-npx tauri build --no-bundle
+# Prerequisites: Node.js 22.18+, Rust (MSVC), WebView2
+npm ci
+npm ci --prefix installer
 
-# Build custom SFX installer
-cd installer
-npm install
-npx tauri build --no-bundle
-cd ..
-node installer/scripts/build-setup.mjs src-tauri/target/release/sada.exe release-out/Sada-Setup.exe
+npm test         # frontend, app and installer tests
+npm run release  # release-out/Sada-Setup.exe and SHA256SUMS.txt
 ```
+
+The tests need no audio device or player, and do not change volume or playback.
 
 ---
 
@@ -92,6 +93,13 @@ flowchart LR
 
 ## Security
 
-- **Strict CSP & Least-Privilege Capabilities**: WebView2 runs with `default-src 'self'` and minimal window/event permissions (`src-tauri/capabilities/default.json`).
+- **Strict CSP & Least-Privilege Capabilities**: WebView2 runs with `default-src 'self'`, and the flyout page may only listen for state events and call Sada's own commands (`src-tauri/capabilities/default.json`).
 - **Zero Command Injection**: All SMTC, WASAPI, and output device switching calls execute directly via typed Windows COM/WinRT APIs — no shell spawning.
-- **Hardened Release Binaries**: Built with Control Flow Guard (`/guard:cf`), ASLR/High-Entropy VA, DEP/NX, stripped debug symbols, and `--remap-path-prefix` so zero local filesystem paths leak into the binary.
+- **Hardened Release Binaries**: Built with Control Flow Guard (`/guard:cf`), ASLR/High-Entropy VA, DEP/NX, and stripped debug symbols. `npm run release` replaces the paths of the build PC and stops if the home folder is still visible in the result.
+- **No Network**: Sada makes no network requests of its own: no account, telemetry or update check. What you play stays on your PC.
+
+---
+
+## Credits
+
+The idea comes from [Taskbar Music Lounge](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-music-lounge.wh.cpp), a Windhawk mod by Hashah2311. This repository began as a modified version of it before Sada was written in Rust.

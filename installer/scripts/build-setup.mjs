@@ -13,13 +13,8 @@ const installerDir = path.resolve(import.meta.dirname, "..");
 const repoRoot = path.resolve(installerDir, "..");
 const appExe = path.resolve(appExeArg);
 const outExe = path.resolve(outExeArg);
-const baseExe = path.resolve(
-  installerDir,
-  "src-tauri",
-  "target",
-  "release",
-  "sada-setup.exe",
-);
+const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(installerDir, "src-tauri", "target");
+const baseExe = path.resolve(targetDir, "release", "sada-setup.exe");
 
 const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
 const rootTauri = JSON.parse(

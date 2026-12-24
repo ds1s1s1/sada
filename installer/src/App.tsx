@@ -176,8 +176,9 @@ export function App() {
           <button
             type="button"
             aria-label={t.close}
+            disabled={phase === "working"}
             onClick={() => void invoke("close_setup")}
-            className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-white/70 hover:bg-white/12 hover:text-white"
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-white/70 hover:bg-white/12 hover:text-white disabled:opacity-40"
           >
             ×
           </button>

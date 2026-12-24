@@ -524,6 +524,10 @@ unsafe extern "system" fn bar_wnd_proc(
             0
         }
         WM_CLOSE => {
+            // The setup and the uninstaller close this window to ask Sada to quit.
+            if ctx.app.state::<crate::AppController>().running.load(Ordering::SeqCst) {
+                ctx.app.exit(0);
+            }
             DestroyWindow(hwnd);
             0
         }

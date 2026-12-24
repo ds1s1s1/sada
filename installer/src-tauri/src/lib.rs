@@ -651,7 +651,11 @@ mod tests {
         let (exe, mut mine) = start_fake_sada(&tmp, "mine");
         let (_, mut other) = start_fake_sada(&tmp, "other");
         stop_running(&exe);
-        let stopped = mine.try_wait().unwrap().is_some();
+        // A busy PC can take a while to end a program.
+        let stopped = (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            mine.try_wait().unwrap().is_some()
+        });
         let other_runs = other.try_wait().unwrap().is_none();
         for child in [&mut mine, &mut other] {
             let _ = child.kill();

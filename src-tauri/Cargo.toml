@@ -1,6 +1,6 @@
 [package]
 name = "sada"
-version = "1.0.0"
+version = "1.0.1"
 description = "Sada (صدى) — Universal Windows Taskbar Audio & Media Control Hub"
 authors = ["Sada Contributors"]
 edition = "2021"

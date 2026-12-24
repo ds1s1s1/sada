@@ -1,6 +1,6 @@
 [package]
 name = "sada-setup"
-version = "1.0.0"
+version = "1.0.1"
 description = "Sada Windows Installer"
 authors = ["Sada Contributors"]
 edition = "2021"

@@ -675,7 +675,12 @@ pub fn run() {
         .expect("Failed to build Sada application");
 
     app.run(|app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { .. } = event {
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+            // The flyout is the only Tauri window. Closing it must not quit the tray app.
+            if code.is_none() {
+                api.prevent_exit();
+                return;
+            }
             let ctrl = app_handle.state::<AppController>();
             ctrl.running.store(false, Ordering::SeqCst);
             ctrl.native_bar.close();

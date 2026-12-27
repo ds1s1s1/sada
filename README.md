@@ -1,16 +1,17 @@
 <div align="center">
 
+**English** &middot; [العربية](README.ar.md)
+
+<br />
+
 <img src="assets/sada-icon.svg" alt="Sada" width="96" height="96" />
 
-# Sada · صدى
+# Sada
 
 **Universal Windows Taskbar Audio & Media Control Hub**
-<br>
-**محور التحكم الشامل بالصوتيات والوسائط في شريط مهام ويندوز**
 
 <p>
   <a href="#features">Features</a> ·
-  <a href="#المميزات">المميزات</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#security">Security</a> ·
@@ -30,7 +31,7 @@
 
 ## Features
 
-**Sada (`صدى`)** is a lightweight, native Windows audio and media control hub that lives cleanly inside your Windows Taskbar. It works universally across **all** audio and media sources — browsers (YouTube, Chrome, Edge, Firefox, Zen), podcasts, lectures, voice calls, games, and desktop players.
+**Sada** is a lightweight, native Windows audio and media control hub that lives cleanly inside your Windows Taskbar. It works universally across **all** audio and media sources — browsers (YouTube, Chrome, Edge, Firefox, Zen), podcasts, lectures, voice calls, games, and desktop players.
 
 - **Inline Clear Glass Taskbar Widget**: Transparent resting appearance that blends into the Windows taskbar, turning on hover into a dark glass capsule with Play/Pause, Previous/Next, the active media title, live 4-bar WASAPI audio level meter, and mouse-wheel master volume control. Readable on dark and light taskbars.
 - **RTL & LTR Taskbar + Per-Monitor DPI Aware**: Automatically detects `Shell_TrayWnd` and `TrayNotifyWnd` in true physical pixels (`PerMonitorV2`) for both Arabic RTL and English LTR Windows layouts. Drag horizontally anywhere along the taskbar (position saved automatically) or double-click to reset. The widget needs a horizontal taskbar; on a vertical one, use the tray icon and the hotkeys.
@@ -38,17 +39,6 @@
 - **WASAPI Per-App Volume Mixer**: Adjust volume or mute any active Windows audio application individually (browsers, Discord, games, desktop players, System Sounds).
 - **1-Click Audio Output Switcher**: Switch default playback endpoints (Headphones, Speakers, HDMI monitors) directly from the flyout.
 - **Bilingual & Themeable**: Full Arabic (RTL) and English (LTR) interface with offline bundled `IBM Plex Sans Arabic` and `Plus Jakarta Sans`, `tabular-nums` alignment, 3 accent themes (Obsidian Gold, Arctic Slate, Emerald Studio), global media/mute hotkeys, and Launch on Startup.
-
----
-
-## المميزات
-
-**صدى (`Sada`)** هو محور تحكم خفيف وسريع بالصوتيات والوسائط يندمج مباشرة داخل شريط مهام ويندوز، ويعمل مع **جميع** مصادر الصوت والتشغيل: المتصفحات (يوتيوب، كروم، إيدج، فايرفوكس)، البودكاست، المحاضرات، المكالمات، الألعاب، ومشغّلات الوسائط.
-
-- **وحدة شريط مهام شفافة (Clear Glass)**: مظهر هادئ يندمج مع شريط المهام مع تحكم مباشر بالتشغيل/الإيقاف، السابق/التالي، مؤشر نبض صوتي حي، والتحكم بمستوى الصوت عبر عجلة الفأرة.
-- **دعم كامل للغة العربية (RTL) والإنجليزية (LTR)**: اكتشاف تلقائي لجهة شريط المهام بدقة البكسل الفيزيائي (`PerMonitorV2`) مع إمكانية السحب الأفقي والنقر المزدوج لإعادة الضبط. تحتاج الأداة إلى شريط مهام أفقي.
-- **نافذة تحكم شاملة (Flyout)**: استعراض جميع جلسات الوسائط النشطة (SMTC)، شريط تمرير تفاعلي، مازج صوت لكل تطبيق على حدة (WASAPI)، ومبدّل أجهزة الإخراج بنقرة واحدة.
-- **مثبّت مظلم مخصص (`Sada-Setup.exe`)**: مثبّت ذاتي الاستخراج (SFX) سريع بدون NSIS، يحافظ على إعداداتك عند الترقية، ومعه أداة إزالة.
 
 ---
 
